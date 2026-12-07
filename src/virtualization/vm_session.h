@@ -3,30 +3,28 @@
 #include <windows.h>
 #include <string>
 
-enum class VmMode { Builtin, Install, Disk };
-enum class VmState { Preparing, Starting, Connected, Graphics, Stopping, Stopped };
+enum class VmState { Preparing, Starting, Running, RunningTerminal, Stopping, StopTimeout, Stopped };
 
 struct VmOptions {
-    VmMode mode = VmMode::Builtin;
     unsigned cpus = 1;
     unsigned memory_mib = 512;
-    unsigned disk_gib = 32;
     bool whpx = false;
-    std::wstring iso;
+    bool debug = false;
 };
 
 inline constexpr UINT VM_MESSAGE = WM_APP + 1;
+inline constexpr UINT VM_CONFIG_NOTICE = WM_APP + 6;
 
 class VmSession {
 public:
     VmSession(HWND window, const std::wstring& directory);
     ~VmSession();
-    bool start(VmOptions options);
-    void send(const char* bytes, size_t size);
+    bool start(VmOptions options, bool recover = false);
     void shutdown(bool force);
-    std::string receive_output();
     bool active() const;
-    std::wstring log_path() const;
+    std::wstring log_folder() const;
+    std::wstring failure() const;
+    bool can_recover() const;
 
     VmSession(const VmSession&) = delete;
     VmSession& operator=(const VmSession&) = delete;
@@ -35,17 +33,16 @@ private:
     static DWORD WINAPI worker_entry(void* context);
     DWORD worker();
     void state(VmState value, LPARAM detail = 0);
-    void post_output(const char* bytes, DWORD size);
+    void report_failure(std::wstring message, DWORD error, bool offer_iso = false);
 
     const HWND window_;
     const std::wstring directory_;
+    mutable SRWLOCK failure_lock_ = SRWLOCK_INIT;
+    std::wstring failure_;
+    bool offer_iso_ = false;
     VmOptions options_;
+    bool recover_ = false;
     HANDLE thread_ = nullptr;
     HANDLE command_ = nullptr;
     HANDLE abort_ = nullptr;
-    SRWLOCK lock_ = SRWLOCK_INIT;
-    std::string outgoing_;
-    std::string incoming_;
-    bool poweroff_requested_ = false;
-    bool output_posted_ = false;
 };

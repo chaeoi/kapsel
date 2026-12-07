@@ -1,0 +1,6 @@
+name: Debian 13
+disk: data/system.qcow2
+seed: images/debian.qcow2
+display: terminal
+# iso: images/installer.iso
+# disk_gib: 16

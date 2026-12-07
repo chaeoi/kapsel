@@ -3,33 +3,78 @@ param([Parameter(Mandatory)][string]$Root)
 $ErrorActionPreference = 'Stop'
 $Root = (Resolve-Path $Root).Path
 $qemu = Join-Path $Root 'runtime/qemu-system-x86_64.exe'
-$imageTool = Join-Path $Root 'runtime/qemu-img.exe'
-foreach ($program in @($qemu, $imageTool)) {
-    & $program --version
-    if ($LASTEXITCODE -ne 0) { throw "Failed to load $program" }
+& $qemu --version
+if ($LASTEXITCODE -ne 0) { throw "Failed to load $qemu" }
+
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class KapselWindow {
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern bool PostMessage(IntPtr window, uint message, IntPtr wp, IntPtr lp);
+
+    [DllImport("user32.dll")]
+    public static extern bool IsWindowVisible(IntPtr window);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern IntPtr FindWindow(string className, string title);
+}
+'@
+
+function Wait-For([scriptblock]$Condition, [string]$Failure) {
+    $deadline = (Get-Date).AddSeconds(30)
+    while ((Get-Date) -lt $deadline) {
+        $result = & $Condition
+        if ($result) { return $result }
+        Start-Sleep -Milliseconds 150
+    }
+    throw $Failure
 }
 
-$app = Start-Process -FilePath (Join-Path $Root 'Kapsel.exe') -WorkingDirectory $Root -PassThru
-$log = Join-Path $Root 'data/qemu.log'
+$program = Join-Path $Root 'Kapsel.exe'
+$config = Join-Path $Root 'kapsel.yml'
+if (-not (Test-Path $config)) { throw 'Default YAML configuration is missing.' }
+Add-Content -Path $config -Value 'iso: images/unused-installer.iso'
+$app = Start-Process -FilePath $program -WorkingDirectory $Root -PassThru
+$log = Join-Path $Root 'data/logs/kapsel.log'
+$qemuLog = Join-Path $Root 'data/logs/qemu.log'
+$vm = $null
 try {
-    $deadline = (Get-Date).AddSeconds(45)
-    $disk = Join-Path $Root 'data/debian.qcow2'
-    $vm = $null
-    while ((Get-Date) -lt $deadline) {
-        $app.Refresh()
-        if ($app.HasExited) { throw 'Kapsel exited during startup.' }
-        $vm = Get-Process 'qemu-system-x86_64' -ErrorAction SilentlyContinue |
-            Where-Object { $_.Path -eq $qemu } | Select-Object -First 1
-        if ($vm -and (Test-Path $disk)) { break }
-        Start-Sleep -Milliseconds 200
+    $vm = Wait-For {
+        Get-Process 'qemu-system-x86_64' -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -eq $qemu -and $_.MainWindowHandle -ne [IntPtr]::Zero } |
+            Select-Object -First 1
+    } 'Double-click did not open the QEMU window.'
+    $null = Wait-For {
+        (Test-Path $log) -and ((Get-Content -Raw $log) -match '\[INFO\] QEMU ready')
+    } 'The VM did not complete startup.'
+    if (-not (Test-Path (Join-Path $Root 'data/system.qcow2'))) { throw 'VM disk is missing.' }
+    if ((Get-Content -Raw $log) -notmatch 'Boot from disk:') { throw 'Disk did not take priority over ISO.' }
+
+    $launcher = [KapselWindow]::FindWindow($null, 'Kapsel')
+    if ($launcher -eq [IntPtr]::Zero) { throw 'Session controller is missing.' }
+    $null = Wait-For { -not [KapselWindow]::IsWindowVisible($launcher) } 'Launcher did not hide after startup.'
+    $duplicate = Start-Process -FilePath $program -WorkingDirectory $Root -PassThru
+    if (-not $duplicate.WaitForExit(5000)) { throw 'Opening the app again started a second session.' }
+    if ([KapselWindow]::IsWindowVisible($launcher)) { throw 'Opening the app again raised the launcher.' }
+
+    if (-not [KapselWindow]::PostMessage($launcher, 0x8002, [IntPtr]::Zero, [IntPtr]::Zero)) {
+        throw 'Could not open the session controls.'
     }
-    if (-not $vm -or -not (Test-Path $disk)) { throw 'Debian VM did not start.' }
-    Start-Sleep -Seconds 4
+    $null = Wait-For { [KapselWindow]::IsWindowVisible($launcher) } 'Session controls did not open.'
+
+    if (-not [KapselWindow]::PostMessage($launcher, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)) {
+        throw 'Could not close the launcher.'
+    }
+    $null = Wait-For { -not [KapselWindow]::IsWindowVisible($launcher) } 'Launcher stayed visible.'
     $vm.Refresh()
-    if ($vm.HasExited) { throw 'QEMU exited during guest startup.' }
-    Write-Host "Kapsel started QEMU and opened the portable disk."
+    if ($vm.HasExited) { throw 'Closing the launcher stopped QEMU.' }
+    Write-Host 'Verified YAML disk priority, direct QEMU startup, and separate session controls.'
 } finally {
-    if (Test-Path $log) { Get-Content $log }
+    foreach ($path in @($log, $qemuLog)) {
+        if (Test-Path $path) { Get-Content $path }
+    }
     if ($vm -and -not $vm.HasExited) { Stop-Process -Id $vm.Id -Force }
     if (-not $app.HasExited) { Stop-Process -Id $app.Id -Force }
 }

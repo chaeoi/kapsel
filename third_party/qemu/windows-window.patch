@@ -1,26 +1,39 @@
 --- a/ui/sdl2.c
 +++ b/ui/sdl2.c
-@@ -645,8 +645,7 @@
+@@ -639,13 +639,14 @@
+         qemu_console_listener_set_refresh(&scon->dcl, 500);
+         break;
+     case SDL_WINDOWEVENT_CLOSE:
+-        if (qemu_console_is_graphic(scon->dcl.con)) {
++        if (scon->idx == 0) {
+             if (scon->opts->has_window_close && !scon->opts->window_close) {
                  allow_close = false;
              }
-             if (allow_close) {
+-            if (allow_close) {
 -                shutdown_action = SHUTDOWN_ACTION_POWEROFF;
 -                qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_UI);
++            if (allow_close && !sdl2_console[0].hidden) {
++                SDL_HideWindow(sdl2_console[0].real_window);
++                sdl2_console[0].hidden = true;
 +                qemu_system_powerdown_request();
              }
          } else {
              SDL_HideWindow(scon->real_window);
-@@ -692,8 +691,7 @@
+@@ -690,9 +691,10 @@
+             if (scon->opts->has_window_close && !scon->opts->window_close) {
                  allow_close = false;
              }
-             if (allow_close) {
+-            if (allow_close) {
 -                shutdown_action = SHUTDOWN_ACTION_POWEROFF;
 -                qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_UI);
++            if (allow_close && !sdl2_console[0].hidden) {
++                SDL_HideWindow(sdl2_console[0].real_window);
++                sdl2_console[0].hidden = true;
 +                qemu_system_powerdown_request();
              }
              break;
          case SDL_MOUSEMOTION:
-@@ -1000,8 +998,15 @@
+@@ -999,8 +1001,15 @@
      }
  #endif
      g_free(dir);

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import os
+import re
 import selectors
 import subprocess
 import tempfile
@@ -39,19 +40,25 @@ def boot(disk, arguments, command, marker):
     start = time.monotonic()
     args = ["qemu-system-x86_64", "-machine", "q35", "-accel", "tcg",
             "-smp", "1", "-m", "512", "-vga", "none", "-display", "none",
-            "-parallel", "none", "-monitor", "none", "-serial", "stdio",
+            "-parallel", "none", "-monitor", "none", "-serial", "none",
+            "-chardev", "stdio,id=console,signal=off",
+            "-device", "virtio-serial-pci,id=consolebus",
+            "-device", "virtconsole,bus=consolebus.0,chardev=console",
             "-drive", f"file={disk},format=qcow2,if=virtio", *arguments]
     with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT) as vm:
         try:
             output = bytearray()
-            wait_for(vm, output, b"user@kapsel")
+            wait_for(vm, output, b"root@debian")
+            visible = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07", b"", output)
+            if visible.lstrip().startswith(b"ppp"):
+                raise RuntimeError("Unexpected boot text")
             print(f"Shell ready in {time.monotonic() - start:.2f} s", flush=True)
             output.clear()
             vm.stdin.write(command.encode() + b"\n")
             vm.stdin.flush()
             wait_for(vm, output, marker, 30)
-            vm.stdin.write(b"sudo poweroff\n")
+            vm.stdin.write(b"poweroff\n")
             vm.stdin.flush()
             if vm.wait(timeout=40):
                 raise RuntimeError("QEMU exited with an error during guest shutdown")
@@ -70,7 +77,9 @@ def main(image):
         thread.start()
         try:
             boot(disk, ["-nic", "none"],
-                 "printf 'kapsel-persistence\\n' > marker; printf 'OFFLINE_%s\\n' OK",
+                 "test \"$(id -u)\" = 0 && test \"$(hostname)\" = debian && "
+                 "test ! -e marker && printf 'kapsel-persistence\\n' > marker && "
+                 "printf 'OFFLINE_%s\\n' OK",
                  b"OFFLINE_OK")
             nat = ["-netdev", "user,id=nat",
                    "-device", "virtio-net-pci,netdev=nat,addr=0x3,romfile="]

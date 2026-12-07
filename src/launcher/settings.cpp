@@ -15,22 +15,22 @@ struct Field {
 const Field fields[] = {
     {IDC_CPUS, L"cpus", 1, 64, &VmOptions::cpus},
     {IDC_MEMORY, L"memory_mib", 256, 262144, &VmOptions::memory_mib},
-    {IDC_CAPACITY, L"disk_gib", 1, 2048, &VmOptions::disk_gib},
 };
 
 INT_PTR CALLBACK settings_dialog(HWND dialog, UINT message, WPARAM command, LPARAM context)
 {
     if (message == WM_INITDIALOG) {
-        auto* settings = reinterpret_cast<Settings*>(context);
+        auto* settings = reinterpret_cast<VmOptions*>(context);
         SetWindowLongPtrW(dialog, DWLP_USER, context);
         for (const auto& field : fields)
-            SetDlgItemInt(dialog, field.control, settings->external.*field.member, FALSE);
+            SetDlgItemInt(dialog, field.control, settings->*field.member, FALSE);
         CheckDlgButton(dialog, IDC_WHPX, settings->whpx ? BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(dialog, IDC_DEBUG_LOG, settings->debug ? BST_CHECKED : BST_UNCHECKED);
         return TRUE;
     }
     if (message == WM_COMMAND && LOWORD(command) == IDOK) {
-        auto* settings = reinterpret_cast<Settings*>(GetWindowLongPtrW(dialog, DWLP_USER));
-        VmOptions options = settings->external;
+        auto* settings = reinterpret_cast<VmOptions*>(GetWindowLongPtrW(dialog, DWLP_USER));
+        VmOptions options = *settings;
         for (const auto& field : fields) {
             wchar_t value[12]{};
             GetDlgItemTextW(dialog, field.control, value, 12);
@@ -45,8 +45,9 @@ INT_PTR CALLBACK settings_dialog(HWND dialog, UINT message, WPARAM command, LPAR
             }
             options.*field.member = number;
         }
-        settings->external = options;
+        *settings = options;
         settings->whpx = IsDlgButtonChecked(dialog, IDC_WHPX) == BST_CHECKED;
+        settings->debug = IsDlgButtonChecked(dialog, IDC_DEBUG_LOG) == BST_CHECKED;
         EndDialog(dialog, IDOK);
         return TRUE;
     }
@@ -58,30 +59,32 @@ INT_PTR CALLBACK settings_dialog(HWND dialog, UINT message, WPARAM command, LPAR
 }
 }
 
-Settings read_settings(const std::wstring& directory)
+VmOptions read_settings(const std::wstring& directory)
 {
-    Settings settings;
+    VmOptions settings;
     const auto path = directory + L"\\settings.ini";
     for (const auto& field : fields) {
         const auto number = GetPrivateProfileIntW(section, field.key,
-            settings.external.*field.member, path.c_str());
+            settings.*field.member, path.c_str());
         if (number >= field.minimum && number <= field.maximum)
-            settings.external.*field.member = number;
+            settings.*field.member = number;
     }
     settings.whpx = GetPrivateProfileIntW(section, L"whpx", 0, path.c_str()) == 1;
+    settings.debug = GetPrivateProfileIntW(section, L"debug_log", 0, path.c_str()) == 1;
     return settings;
 }
 
-bool edit_settings(HWND owner, const std::wstring& directory, Settings& settings)
+bool edit_settings(HWND owner, const std::wstring& directory, VmOptions& settings)
 {
     if (DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_SETTINGS), owner,
                         settings_dialog, reinterpret_cast<LPARAM>(&settings)) != IDOK)
         return false;
     const auto path = directory + L"\\settings.ini";
     for (const auto& field : fields) {
-        const auto value = std::to_wstring(settings.external.*field.member);
+        const auto value = std::to_wstring(settings.*field.member);
         if (!WritePrivateProfileStringW(section, field.key, value.c_str(), path.c_str()))
             return false;
     }
-    return WritePrivateProfileStringW(section, L"whpx", settings.whpx ? L"1" : L"0", path.c_str());
+    return WritePrivateProfileStringW(section, L"whpx", settings.whpx ? L"1" : L"0", path.c_str()) &&
+           WritePrivateProfileStringW(section, L"debug_log", settings.debug ? L"1" : L"0", path.c_str());
 }

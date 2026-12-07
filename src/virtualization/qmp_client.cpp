@@ -95,5 +95,5 @@ bool initialize_qmp(HANDLE pipe, HANDLE cancel)
 bool request_powerdown(HANDLE pipe, HANDLE cancel)
 {
     const char request[] = "{\"execute\":\"system_powerdown\",\"id\":2}\r\n";
-    return qmp_command(pipe, cancel, request, sizeof(request) - 1);
+    return write_vm_pipe(pipe, cancel, request, sizeof(request) - 1);
 }

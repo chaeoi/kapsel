@@ -3,7 +3,7 @@ set -euo pipefail
 
 repository=$(cd -- "$(dirname -- "$0")/.." && pwd)
 if [[ $# != 1 ]]; then
-    echo "Usage: sudo tools/build_guest_image.sh OUTPUT.qcow2" >&2
+    echo "Usage: sudo tools/build_debian_image.sh OUTPUT.qcow2" >&2
     exit 2
 fi
 if [[ $EUID != 0 ]]; then
@@ -49,7 +49,7 @@ if [[ -n ${KAPSEL_DEBIAN_CACHE:-} ]]; then
     mkdir -p "$KAPSEL_DEBIAN_CACHE"
     cache=(--cache-dir="$KAPSEL_DEBIAN_CACHE")
 fi
-packages=$(paste -sd, "$repository/guest/debian/packages.txt")
+packages=$(paste -sd, "$repository/images/debian/packages.txt")
 keyring=${KAPSEL_DEBIAN_KEYRING:-}
 if [[ -z $keyring ]]; then
     keyring_digest=9ea7778e443144ca490668737a8ab22dd3e748bb99e805e22ec055abeb3c7fac
@@ -77,35 +77,27 @@ if ! DEBIAN_FRONTEND=noninteractive chroot "$root" /debootstrap/debootstrap --se
 fi
 rm -f "$root/usr/sbin/policy-rc.d"
 
-printf 'kapsel\n' > "$root/etc/hostname"
-printf '127.0.0.1 localhost\n127.0.1.1 kapsel\n' > "$root/etc/hosts"
+printf 'debian\n' > "$root/etc/hostname"
+printf '127.0.0.1 localhost\n127.0.1.1 debian\n' > "$root/etc/hosts"
 printf 'LABEL=kapsel / ext4 defaults,noatime 0 1\n' > "$root/etc/fstab"
 cat > "$root/etc/apt/sources.list" <<'SOURCES'
 deb https://deb.debian.org/debian trixie main
 deb https://deb.debian.org/debian trixie-updates main
 deb https://security.debian.org/debian-security trixie-security main
 SOURCES
-install -D "$repository/guest/debian/ethernet.network" "$root/etc/systemd/network/10-ethernet.network"
+install -D "$repository/images/debian/ethernet.network" "$root/etc/systemd/network/10-ethernet.network"
 ln -snf /run/systemd/resolve/stub-resolv.conf "$root/etc/resolv.conf"
 systemctl --root="$root" enable systemd-networkd.service systemd-resolved.service
 systemctl --root="$root" disable systemd-networkd-wait-online.service
-mkdir -p "$root/etc/systemd/system/serial-getty@ttyS0.service.d"
-cp "$repository/guest/debian/serial-getty.conf" \
-    "$root/etc/systemd/system/serial-getty@ttyS0.service.d/autologin.conf"
-systemctl --root="$root" enable serial-getty@ttyS0.service
-chroot "$root" useradd -m -s /bin/bash user
+mkdir -p "$root/etc/systemd/system/serial-getty@hvc0.service.d"
+cp "$repository/images/debian/serial-getty.conf" \
+    "$root/etc/systemd/system/serial-getty@hvc0.service.d/autologin.conf"
+systemctl --root="$root" enable serial-getty@hvc0.service
 chroot "$root" passwd -l root
-printf 'user ALL=(ALL) NOPASSWD: ALL\n' > "$root/etc/sudoers.d/local-console"
-chmod 0440 "$root/etc/sudoers.d/local-console"
-cat > "$root/home/user/.bashrc" <<'PROFILE'
-[[ $- == *i* ]] || return
-PS1='\[\e[1;36m\]\u@\h\[\e[0m\]:\[\e[1;34m\]\w\[\e[0m\]\$ '
-alias ls='ls --color=auto'
-PROFILE
-chroot "$root" chown user:user /home/user/.bashrc
+touch "$root/root/.hushlogin"
 
 # Always install the drivers used by the built-in Q35 VM, even under a host chroot.
-printf 'virtio_pci\nvirtio_blk\nvirtio_net\n' >> "$root/etc/initramfs-tools/modules"
+printf 'virtio_pci\nvirtio_blk\nvirtio_net\nvirtio_console\n' >> "$root/etc/initramfs-tools/modules"
 printf 'MODULES=list\n' > "$root/etc/initramfs-tools/conf.d/kapsel"
 printf 'ext4\n' >> "$root/etc/initramfs-tools/modules"
 chroot "$root" update-initramfs -u -k all
@@ -119,7 +111,7 @@ find "$root/var/lib/apt/lists" -type f -delete
 
 grub-install --target=i386-pc --boot-directory="$root/boot" \
     --modules='part_msdos ext2 biosdisk' "$partition"
-cp "$repository/guest/debian/grub.cfg" "$root/boot/grub/grub.cfg"
+cp "$repository/images/debian/grub.cfg" "$root/boot/grub/grub.cfg"
 sync -f "$root"
 fstrim "$root"
 umount -R "$root"

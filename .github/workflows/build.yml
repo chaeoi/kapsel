@@ -57,13 +57,13 @@ jobs:
       - name: Build the offline Debian image
         if: steps.version.outputs.version != ''
         run: |
-          sudo tools/build_guest_image.sh "$RUNNER_TEMP/debian.qcow2"
+          sudo tools/build_debian_image.sh "$RUNNER_TEMP/debian.qcow2"
 
       - name: Test versioning and guest boot
         if: steps.version.outputs.version != ''
         run: |
           python3 -m unittest discover -s tests -v
-          python3 tests/guest_smoke.py "$RUNNER_TEMP/debian.qcow2"
+          python3 tests/debian_smoke.py "$RUNNER_TEMP/debian.qcow2"
 
       - name: Verify the portable package
         if: steps.version.outputs.version != ''
@@ -71,7 +71,7 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           python3 tools/package.py --version "$VERSION" \
-            --qemu-runtime "$RUNNER_TEMP/runtime" --guest-image "$RUNNER_TEMP/debian.qcow2" \
+            --qemu-runtime "$RUNNER_TEMP/runtime" --debian-image "$RUNNER_TEMP/debian.qcow2" \
             --output-dir "$RUNNER_TEMP/kapsel-artifacts"
           cd "$RUNNER_TEMP/kapsel-artifacts"
           sha256sum --check SHA256SUMS

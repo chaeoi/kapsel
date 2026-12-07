@@ -101,20 +101,20 @@ def build(work, output, jobs, source_output):
         "--disable-fdt",
         "--disable-docs", "--disable-werror", "--disable-debug-info",
         f"--extra-cflags=-I{sysroot}/include",
-        f"--extra-ldflags=-L{sysroot}/lib", cwd=build_dir, env=env)
+        f"--extra-ldflags=-L{sysroot}/lib -lgdi32 -lcomctl32", cwd=build_dir, env=env)
     run("ninja", "-j", str(jobs), "qemu-system-x86_64.exe", "qemu-img.exe", cwd=build_dir, env=env)
 
     output.mkdir(parents=True, exist_ok=True)
     firmware = output / "firmware"
     firmware.mkdir(exist_ok=True)
-    for name in ("bios-256k.bin", "vgabios-stdvga.bin", "kvmvapic.bin"):
+    for name in ("bios-256k.bin", "kvmvapic.bin", "vgabios-stdvga.bin"):
         shutil.copy2(qemu_dir / "pc-bios" / name, firmware)
     for name in ("COPYING", "COPYING.LIB"):
         shutil.copy2(qemu_dir / name, output)
     toolchain_target = toolchain_bin.parent / TARGET
     libraries = {path.name.lower(): path for folder in (sysroot / "bin", toolchain_target / "bin")
                  for path in folder.glob("*.dll")}
-    pending = [build_dir / "qemu-system-x86_64.exe", build_dir / "qemu-img.exe"]
+    pending = [build_dir / name for name in ("qemu-system-x86_64.exe", "qemu-img.exe")]
     for path in (build_dir / "subprojects" / "slirp").glob("*.dll"):
         libraries[path.name.lower()] = path
     shutil.copy2(slirp_dir / "COPYRIGHT", output / "libslirp-COPYRIGHT")

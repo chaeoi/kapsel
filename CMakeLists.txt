@@ -15,28 +15,26 @@ configure_file(packaging/windows/version.h.in generated/version.h @ONLY)
 configure_file(packaging/windows/kapsel.manifest generated/kapsel.manifest COPYONLY)
 
 include(FetchContent)
-FetchContent_Declare(libvterm
-    URL https://www.leonerd.org.uk/code/libvterm/libvterm-0.3.3.tar.gz
-    URL_HASH SHA256=09156f43dd2128bd347cbeebe50d9a571d32c64e0cf18d211197946aff7226e0)
-FetchContent_MakeAvailable(libvterm)
-add_library(vterm STATIC
-    ${libvterm_SOURCE_DIR}/src/encoding.c
-    ${libvterm_SOURCE_DIR}/src/keyboard.c
-    ${libvterm_SOURCE_DIR}/src/mouse.c
-    ${libvterm_SOURCE_DIR}/src/parser.c
-    ${libvterm_SOURCE_DIR}/src/pen.c
-    ${libvterm_SOURCE_DIR}/src/screen.c
-    ${libvterm_SOURCE_DIR}/src/state.c
-    ${libvterm_SOURCE_DIR}/src/unicode.c
-    ${libvterm_SOURCE_DIR}/src/vterm.c)
-target_include_directories(vterm PUBLIC ${libvterm_SOURCE_DIR}/include)
-target_compile_definitions(vterm PRIVATE _CRT_SECURE_NO_WARNINGS)
+if(POLICY CMP0135)
+    cmake_policy(SET CMP0135 NEW)
+endif()
+FetchContent_Declare(libyaml
+    URL https://codeload.github.com/yaml/libyaml/tar.gz/refs/tags/0.2.5
+    URL_HASH SHA256=fa240dbf262be053f3898006d502d514936c818e422afdcf33921c63bed9bf2e
+    SOURCE_SUBDIR _populate_only)
+FetchContent_MakeAvailable(libyaml)
+set(BUILD_TESTING OFF CACHE BOOL "Build dependency tests")
+set(BUILD_SHARED_LIBS OFF)
+add_subdirectory("${libyaml_SOURCE_DIR}" "${libyaml_BINARY_DIR}" EXCLUDE_FROM_ALL)
 
 add_executable(Kapsel WIN32
-    src/app/main.cpp
-    src/app/app_window.cpp
-    src/app/settings.cpp
-    src/terminal/terminal_view.cpp
+    src/launcher/main.cpp
+    src/launcher/launcher_window.cpp
+    src/launcher/session_dock.cpp
+    src/launcher/window_style.cpp
+    src/launcher/settings.cpp
+    src/diagnostics/session_log.cpp
+    src/virtualization/boot_config.cpp
     src/virtualization/vm_session.cpp
     src/virtualization/qmp_client.cpp
     packaging/windows/kapsel.rc)
@@ -44,12 +42,12 @@ target_compile_features(Kapsel PRIVATE cxx_std_17)
 target_compile_definitions(Kapsel PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX
     _WIN32_WINNT=0x0A00)
 target_include_directories(Kapsel PRIVATE src ${CMAKE_CURRENT_BINARY_DIR}/generated)
-target_link_libraries(Kapsel PRIVATE vterm comdlg32 dwmapi gdi32 shell32 advapi32 bcrypt)
+target_link_libraries(Kapsel PRIVATE dwmapi gdi32 shell32 advapi32 bcrypt yaml)
 if(MINGW)
-    target_compile_options(vterm PRIVATE -Wno-attributes)
     target_compile_options(Kapsel PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wpedantic>)
     target_link_options(Kapsel PRIVATE -municode -static -static-libgcc -static-libstdc++)
 endif()
 
 install(TARGETS Kapsel RUNTIME DESTINATION .)
-install(FILES "${libvterm_SOURCE_DIR}/LICENSE" DESTINATION licenses RENAME libvterm.txt)
+install(FILES packaging/kapsel.yml DESTINATION .)
+install(FILES "${libyaml_SOURCE_DIR}/License" DESTINATION runtime/licenses RENAME libyaml-LICENSE)

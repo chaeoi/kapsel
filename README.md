@@ -1,41 +1,61 @@
 # Kapsel
 
-Windows x64 便携虚拟机。解压后双击 `Kapsel.exe`，即可离线进入内置的 Debian 13 命令行。也可以通过同一个窗口从自选 ISO 启动图形虚拟机。
+Windows x64 便携虚拟机。解压后双击 `Kapsel.exe`，随包提供的 `kapsel.yml` 会启动 Debian 13 命令行，离线进入 `root@debian`。
 
 [下载 Windows x64 便携包](https://github.com/chaeoi/kapsel/releases/latest)
 
 ## 使用
 
-将 ZIP 完整解压到有写入权限的目录。使用 Windows 10 2004 或更新版本的 x64 系统。
+在 Windows 10 2004 或更新版本的 x64 系统上，将 ZIP 完整解压到有写入权限的目录。
 
 | 操作 | 用法 |
 | --- | --- |
-| 打开内置 Debian | 双击 `Kapsel.exe`。系统会以普通用户登录，提供 Bash、APT 和 sudo。 |
-| 从 ISO 安装 | 点击「从 ISO 启动」，选择支持传统 BIOS 启动的 x86-64 ISO。图形窗口出现后，主窗口最小化。 |
-| 进入 ISO 安装的系统 | 在主窗口的更多操作中选择「从 ISO 虚拟硬盘启动」。 |
-| 设置虚拟硬件 | 「虚拟机设置」可调整 ISO 虚拟机的 CPU 数、内存和新盘容量。设置于下次启动生效。 |
-| 关机 | 在客户机内关机、使用主窗口的「关机」，或关闭 ISO 图形窗口以向客户机发送电源事件。 |
+| 启动 | 双击 `Kapsel.exe` 进入会话。再次双击会切回当前会话。 |
+| 调整终端 | 拖动边缘可改变行数和列数。使用控制条的字号按钮，或按 `Ctrl+=`、`Ctrl+-`、`Ctrl+0` 调整或恢复字号。 |
+| 管理会话 | Debian 终端的控制条提供主页、设置、日志和关机。会话窗口的系统菜单也提供设置、日志和关机。 |
+| 关机 | 在终端运行 `poweroff`，点击「关机」，或关闭终端窗口。客户机超过 10 秒仍未退出时，启动器会提供强制关闭。 |
 
-内置 Debian 使用 1 个虚拟 CPU、512 MiB 内存和 4 GiB 虚拟磁盘。ISO 虚拟机默认使用 2 个虚拟 CPU、4 GiB 内存和 32 GiB 新盘。两种模式默认使用 TCG 和用户态 NAT。「优先使用 WHPX」适用于两种模式。打开此设置后，QEMU 会优先使用 Windows 虚拟机监控程序平台，初始化失败时回退到 TCG。 [WHPX 文档](https://www.qemu.org/docs/master/system/whpx.html)
+默认使用 1 个虚拟 CPU、512 MiB 内存和用户态 NAT。随包提供的 Debian 磁盘容量为 4 GiB。「设置」可调整 CPU 数、内存，或选择优先使用 WHPX。WHPX 初始化失败时，QEMU 回退到 TCG。 [WHPX 文档](https://www.qemu.org/docs/master/system/whpx.html)
 
-### 文件与备份
+### 启动配置
 
-- `data/debian.qcow2` 保存内置 Debian 的系统和用户文件。首次启动时由随包镜像生成。
-- `data/iso.qcow2` 保存从外部 ISO 安装的系统。磁盘文件随实际写入增长。
-- `settings.ini` 保存虚拟硬件和加速设置。`data/qemu.log` 记录最近一次虚拟机启动。
+在与 `Kapsel.exe` 同级的 `kapsel.yml` 中指定镜像。相对路径从便携包目录解析。
 
-关机后可复制对应的 QCOW2 文件做备份。
+```yaml
+name: Debian 13
+disk: data/system.qcow2
+seed: images/debian.qcow2
+display: terminal
+```
 
-### 官方安装镜像
+1. 填写了 `disk` 就启动该 QCOW2 磁盘。首次启动时，如果该盘还没有创建，会复制配置里的 `seed`。关机后可以复制工作磁盘备份。
+2. 同时填写 `disk` 和 `iso` 时，磁盘优先。磁盘无法打开或 BIOS 找不到可启动系统时，界面会报错。ISO 存在时，可选择「从 ISO 启动」。
+3. 要直接全新安装，只填写 `iso`。安装使用 `data/` 下新建的 QCOW2，大小由 `disk_gib` 设置，默认 16 GiB。安装器重启、BIOS 第一次从新盘启动时，Kapsel 会把新盘写入 `disk`，保留 ISO 作为恢复入口。
 
-| 镜像 | 大小 | 安装方式 |
-| --- | --- | --- |
-| Debian 13 amd64 [mini.iso](https://deb.debian.org/debian/dists/trixie/main/installer-amd64/current/images/netboot/mini.iso) | 约 64 MiB | 在安装过程中联网获取 Debian 软件包。 |
-| Ubuntu 26.04.1 LTS amd64 [Mini ISO](https://cdimage.ubuntu.com/ubuntu-mini-iso/releases/26.04.1/release/ubuntu-mini-iso-26.04.1-mini-iso-amd64.iso) | 约 122 MiB | 联网下载所选 Ubuntu 安装镜像。 |
+```yaml
+name: Debian
+iso: images/debian-installer.iso
+disk_gib: 16
+```
+
+安装镜像须能通过 x86-64 BIOS 启动，目标系统须支持 VirtIO 磁盘。安装过程和新系统使用 QEMU 屏幕。使用 `display: terminal` 时，虚拟机通过 VirtIO 控制台 `hvc0` 输出。 [QEMU 启动参数](https://www.qemu.org/docs/master/system/invocation.html)
+
+`settings.ini` 保存虚拟硬件、加速和日志设置。
+
+### 日志
+
+`data/logs/kapsel.log` 记录带 UTC 时间的会话事件，达到 1 MiB 后在下次启动时轮换。`data/logs/qemu.log` 保存 QEMU 输出，两者各保留一份上一版日志。`data/logs/firmware.log` 记录当次 BIOS 的启动结果。
+
+| 级别 | 记录内容 |
+| --- | --- |
+| `INFO` | 启动、磁盘准备、关机请求和正常退出 |
+| `WARN` | 关机超时、请求失败和手动强制关闭 |
+| `ERROR` | 启动、控制连接和进程异常，附错误码 |
+| `DEBUG` | 虚拟硬件和请求的加速模式等排障信息，可在设置中启用 |
 
 ## 源码构建
 
-在 Ubuntu 24.04 x86-64 上准备构建依赖，分别生成 QEMU 运行时和 Debian 磁盘，再组装便携包。Debian 构建使用独立挂载命名空间，需要 root 和可用的 loop 设备。
+构建环境为 Ubuntu 24.04 x86-64。镜像构建使用独立挂载命名空间，需要 root 和可用的 loop 设备。
 
 ```sh
 sudo apt-get install cmake ninja-build g++-mingw-w64-x86-64-win32 \
@@ -44,26 +64,22 @@ sudo apt-get install cmake ninja-build g++-mingw-w64-x86-64-win32 \
 
 build_root="$(mktemp -d)"
 python3 tools/build_qemu.py --work-dir "$build_root/qemu" --output-dir "$build_root/runtime"
-sudo tools/build_guest_image.sh "$build_root/debian.qcow2"
-python3 tests/guest_smoke.py "$build_root/debian.qcow2"
+sudo tools/build_debian_image.sh "$build_root/debian.qcow2"
+python3 tests/debian_smoke.py "$build_root/debian.qcow2"
 python3 tools/package.py --qemu-runtime "$build_root/runtime" \
-  --guest-image "$build_root/debian.qcow2" --output-dir "$build_root/artifacts"
+  --debian-image "$build_root/debian.qcow2" --output-dir "$build_root/artifacts"
 ```
 
 | 路径 | 职责 |
 | --- | --- |
-| `src/app/` | Win32 主窗口、系统切换、硬件设置 |
-| `src/terminal/` | 内置终端的输入、绘制和滚动历史 |
-| `src/virtualization/` | 虚拟磁盘、QEMU 进程、串口和 QMP 管理 |
-| `guest/debian/` | 内置 Debian 的软件包和启动配置 |
-| `third_party/qemu/` | 上游版本锁、虚拟设备配置、Windows 集成补丁 |
-| `packaging/windows/` | Windows 工具链、应用资源和运行清单 |
-| `tools/`, `tests/` | 构建、打包、验收和发布 |
+| `src/launcher/` | Win32 启动器、会话控制条和设置 |
+| `src/virtualization/` | 磁盘、QEMU 进程和关机状态 |
+| `src/diagnostics/` | 日志格式、级别和轮换 |
+| `images/debian/` | Debian 软件包和启动配置 |
+| `third_party/qemu/` | QEMU 版本锁、设备清单和终端补丁 |
+| `packaging/windows/` | Windows 工具链和应用资源 |
+| `tools/`、`tests/` | 构建、打包、验收和发布 |
 
-GitHub Actions 在 Linux 构建、测试离线镜像和 NAT，然后在 Windows 检查便携包。通过检查的 `main` 构建按 UTC 年月及当月序号发布，附带 ZIP、QEMU 源码归档和 SHA-256 校验文件。
+GitHub Actions 从源码构建 QEMU，在临时写入层验证 Debian 启动、持久化和 NAT，再在 Windows 检查解压后的便携包。通过检查的 `main` 构建会发布 ZIP、QEMU 源码归档和 SHA-256 校验文件。
 
-### 上游组件
-
-QEMU 11.1.3 从源码构建，仅生成 Windows x64 运行所需的虚拟机程序与磁盘工具。设备配置保留 Q35、VirtIO 磁盘和网卡、AHCI 光驱、VGA、USB 指针、串口与 ACPI。上游文件、补丁和编译配置见 QEMU 源码归档与仓库的 `third_party/qemu/`。运行时许可证随包提供。 [QEMU](https://www.qemu.org/) · [SeaBIOS](https://github.com/qemu/seabios)
-
-内置系统来自 Debian 13 软件包仓库。镜像内的 `/usr/share/doc/` 保留软件包版权说明，便携包的 `guest/debian.packages` 记录二进制包与源码包版本。 [Debian 源码归档](https://snapshot.debian.org/)
+QEMU 11.1.3 运行时保留 Q35、VirtIO、NAT 和 BIOS 安装所需设备。内置镜像的 `/usr/share/doc/` 保留上游版权说明，`images/debian.packages` 记录软件包与源码包版本。 [QEMU](https://www.qemu.org/) · [Debian 源码归档](https://snapshot.debian.org/)
