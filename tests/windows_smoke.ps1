@@ -9,6 +9,7 @@ if ($LASTEXITCODE -ne 0) { throw "Failed to load $qemu" }
 Add-Type @'
 using System;
 using System.Runtime.InteropServices;
+using System.Text;
 
 public static class KapselWindow {
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
@@ -17,8 +18,32 @@ public static class KapselWindow {
     [DllImport("user32.dll")]
     public static extern bool IsWindowVisible(IntPtr window);
 
+    private delegate bool WindowVisitor(IntPtr window, IntPtr context);
+
+    [DllImport("user32.dll")]
+    private static extern bool EnumWindows(WindowVisitor visitor, IntPtr context);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    public static extern IntPtr FindWindow(string className, string title);
+    private static extern int GetClassName(IntPtr window, StringBuilder className, int capacity);
+
+    public static IntPtr FindLauncher(uint processId) {
+        var launcher = IntPtr.Zero;
+        var className = new StringBuilder(128);
+        EnumWindows((window, context) => {
+            GetWindowThreadProcessId(window, out uint owner);
+            if (owner != processId)
+                return true;
+            if (GetClassName(window, className, className.Capacity) == 0 ||
+                !className.ToString().StartsWith("Kapsel.Launcher.", StringComparison.Ordinal))
+                return true;
+            launcher = window;
+            return false;
+        }, IntPtr.Zero);
+        return launcher;
+    }
 }
 '@
 
@@ -52,8 +77,10 @@ try {
     if (-not (Test-Path (Join-Path $Root 'data/system.qcow2'))) { throw 'VM disk is missing.' }
     if ((Get-Content -Raw $log) -notmatch 'Boot from disk:') { throw 'Disk did not take priority over ISO.' }
 
-    $launcher = [KapselWindow]::FindWindow($null, 'Kapsel')
-    if ($launcher -eq [IntPtr]::Zero) { throw 'Session controller is missing.' }
+    $launcher = Wait-For {
+        $window = [KapselWindow]::FindLauncher($app.Id)
+        if ($window -ne [IntPtr]::Zero) { $window }
+    } "Session controller was not found for Kapsel process $($app.Id)."
     $null = Wait-For { -not [KapselWindow]::IsWindowVisible($launcher) } 'Launcher did not hide after startup.'
     $duplicate = Start-Process -FilePath $program -WorkingDirectory $Root -PassThru
     if (-not $duplicate.WaitForExit(5000)) { throw 'Opening the app again started a second session.' }
