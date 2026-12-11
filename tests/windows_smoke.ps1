@@ -3,52 +3,17 @@ param([Parameter(Mandatory)][string]$Root)
 $ErrorActionPreference = 'Stop'
 $Root = (Resolve-Path $Root).Path
 $qemu = Join-Path $Root 'runtime/qemu-system-x86_64.exe'
+$tabby = Join-Path $Root 'runtime/tabby/Tabby.exe'
+$program = Join-Path $Root 'Kapsel.exe'
+$config = Join-Path $Root 'kapsel.yml'
+$log = Join-Path $Root 'data/logs/kapsel.log'
+$qemuLog = Join-Path $Root 'data/logs/qemu.log'
 & $qemu --version
 if ($LASTEXITCODE -ne 0) { throw "Failed to load $qemu" }
+if (-not (Test-Path $tabby)) { throw 'Bundled Tabby is missing.' }
 
-Add-Type @'
-using System;
-using System.Runtime.InteropServices;
-using System.Text;
-
-public static class KapselWindow {
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    public static extern bool PostMessage(IntPtr window, uint message, IntPtr wp, IntPtr lp);
-
-    [DllImport("user32.dll")]
-    public static extern bool IsWindowVisible(IntPtr window);
-
-    private delegate bool WindowVisitor(IntPtr window, IntPtr context);
-
-    [DllImport("user32.dll")]
-    private static extern bool EnumWindows(WindowVisitor visitor, IntPtr context);
-
-    [DllImport("user32.dll")]
-    private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern int GetClassName(IntPtr window, StringBuilder className, int capacity);
-
-    public static IntPtr FindLauncher(uint processId) {
-        var launcher = IntPtr.Zero;
-        var className = new StringBuilder(128);
-        EnumWindows((window, context) => {
-            GetWindowThreadProcessId(window, out uint owner);
-            if (owner != processId)
-                return true;
-            if (GetClassName(window, className, className.Capacity) == 0 ||
-                !className.ToString().StartsWith("Kapsel.Launcher.", StringComparison.Ordinal))
-                return true;
-            launcher = window;
-            return false;
-        }, IntPtr.Zero);
-        return launcher;
-    }
-}
-'@
-
-function Wait-For([scriptblock]$Condition, [string]$Failure) {
-    $deadline = (Get-Date).AddSeconds(30)
+function Wait-For([scriptblock]$Condition, [string]$Failure, [int]$Seconds = 45) {
+    $deadline = (Get-Date).AddSeconds($Seconds)
     while ((Get-Date) -lt $deadline) {
         $result = & $Condition
         if ($result) { return $result }
@@ -57,51 +22,103 @@ function Wait-For([scriptblock]$Condition, [string]$Failure) {
     throw $Failure
 }
 
-$program = Join-Path $Root 'Kapsel.exe'
-$config = Join-Path $Root 'kapsel.yml'
+function Find-Program([string]$Path) {
+    $name = [IO.Path]::GetFileNameWithoutExtension($Path)
+    Get-Process -Name $name -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Path }
+}
+
+function Start-Controller([string]$Arguments) {
+    $info = [Diagnostics.ProcessStartInfo]::new($program, $Arguments)
+    $info.UseShellExecute = $false
+    $info.RedirectStandardInput = $true
+    $info.RedirectStandardOutput = $true
+    [Diagnostics.Process]::Start($info)
+}
+
+function Read-Until($Stream, [string]$Pattern) {
+    $buffer = [byte[]]::new(4096)
+    $output = [Text.StringBuilder]::new()
+    $timeout = [Threading.CancellationTokenSource]::new(60000)
+    try {
+        while ($true) {
+            $read = $Stream.ReadAsync($buffer, 0, $buffer.Length, $timeout.Token).GetAwaiter().GetResult()
+            if ($read -eq 0) { break }
+            $null = $output.Append([Text.Encoding]::ASCII.GetString($buffer, 0, $read))
+            if ($output.ToString() -match $Pattern) { return }
+        }
+    } catch [OperationCanceledException] {
+        # Report the guest output below.
+    } finally {
+        $timeout.Dispose()
+    }
+    throw "Console did not produce '$Pattern'. Received: $output"
+}
+
+function Send-Guest($Stream, [string]$Command) {
+    $bytes = [Text.Encoding]::ASCII.GetBytes($Command + "`r")
+    $Stream.Write($bytes, 0, $bytes.Length)
+    $Stream.Flush()
+}
+
 if (-not (Test-Path $config)) { throw 'Default YAML configuration is missing.' }
 Add-Content -Path $config -Value 'iso: images/unused-installer.iso'
-$app = Start-Process -FilePath $program -WorkingDirectory $Root -PassThru
-$log = Join-Path $Root 'data/logs/kapsel.log'
-$qemuLog = Join-Path $Root 'data/logs/qemu.log'
-$vm = $null
+$pipe = $null
 try {
-    $vm = Wait-For {
-        Get-Process 'qemu-system-x86_64' -ErrorAction SilentlyContinue |
-            Where-Object { $_.Path -eq $qemu -and $_.MainWindowHandle -ne [IntPtr]::Zero } |
+    $launch = Start-Process -FilePath $program -WorkingDirectory $Root -PassThru
+    if (-not $launch.WaitForExit(10000) -or $launch.ExitCode -ne 0) {
+        throw 'Kapsel did not hand off to Tabby.'
+    }
+    $windowedTabby = Wait-For {
+        Find-Program $tabby | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero } |
             Select-Object -First 1
-    } 'Double-click did not open the QEMU window.'
+    } 'Tabby did not open a window.'
     $null = Wait-For {
         (Test-Path $log) -and ((Get-Content -Raw $log) -match '\[INFO\] QEMU ready')
-    } 'The VM did not complete startup.'
-    if (-not (Test-Path (Join-Path $Root 'data/system.qcow2'))) { throw 'VM disk is missing.' }
+    } 'The bundled Tabby profile did not start a VM.'
+
+    $vms = @(Find-Program $qemu)
+    if ($vms.Count -ne 1 -or $vms[0].MainWindowHandle -ne [IntPtr]::Zero) {
+        throw 'The terminal profile must run one QEMU process without an SDL window.'
+    }
     if ((Get-Content -Raw $log) -notmatch 'Boot from disk:') { throw 'Disk did not take priority over ISO.' }
+    if (-not (Test-Path (Join-Path $Root 'data/system.qcow2'))) { throw 'VM disk is missing.' }
 
-    $launcher = Wait-For {
-        $window = [KapselWindow]::FindLauncher($app.Id)
-        if ($window -ne [IntPtr]::Zero) { $window }
-    } "Session controller was not found for Kapsel process $($app.Id)."
-    $null = Wait-For { -not [KapselWindow]::IsWindowVisible($launcher) } 'Launcher did not hide after startup.'
     $duplicate = Start-Process -FilePath $program -WorkingDirectory $Root -PassThru
-    if (-not $duplicate.WaitForExit(5000)) { throw 'Opening the app again started a second session.' }
-    if ([KapselWindow]::IsWindowVisible($launcher)) { throw 'Opening the app again raised the launcher.' }
-
-    if (-not [KapselWindow]::PostMessage($launcher, 0x8002, [IntPtr]::Zero, [IntPtr]::Zero)) {
-        throw 'Could not open the session controls.'
+    if (-not $duplicate.WaitForExit(10000) -or $duplicate.ExitCode -ne 0) {
+        throw 'Opening the app again did not return to Tabby.'
     }
-    $null = Wait-For { [KapselWindow]::IsWindowVisible($launcher) } 'Session controls did not open.'
+    Start-Sleep -Milliseconds 500
+    if (@(Find-Program $qemu).Count -ne 1) { throw 'Opening the app again started another VM.' }
 
-    if (-not [KapselWindow]::PostMessage($launcher, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)) {
-        throw 'Could not close the launcher.'
+    # QEMU opens its pipes before Debian starts listening for the ACPI power button.
+    Start-Sleep -Seconds 30
+    if (-not $windowedTabby.CloseMainWindow()) { throw 'Could not close the Tabby window.' }
+    if (-not $windowedTabby.WaitForExit(30000)) { throw 'Tabby did not exit.' }
+    $null = Wait-For { -not (Find-Program $qemu) } 'Closing Tabby did not stop the VM.' 40
+    $null = Wait-For { -not (Find-Program $program) } 'The VM controller stayed alive.'
+
+    $token = [Guid]::NewGuid().ToString('N')
+    $controller = Start-Controller "--console $token"
+    $pipe = [IO.Pipes.NamedPipeClientStream]::new('.', "kapsel-console-$token",
+        [IO.Pipes.PipeDirection]::InOut, [IO.Pipes.PipeOptions]::Asynchronous)
+    $pipe.Connect(30000)
+    Read-Until $pipe 'root@debian'
+    $controller.StandardInput.WriteLine([string](120 * 65536 + 34))
+    $controller.StandardInput.Flush()
+    Start-Sleep -Milliseconds 750
+    Send-Guest $pipe "stty size; printf 'KAPSEL-%s\n' OK"
+    Read-Until $pipe '34 120[\s\S]*KAPSEL-OK'
+    Send-Guest $pipe 'poweroff'
+    if (-not $controller.WaitForExit(40000) -or $controller.ExitCode -ne 0) {
+        throw 'The VM did not shut down cleanly.'
     }
-    $null = Wait-For { -not [KapselWindow]::IsWindowVisible($launcher) } 'Launcher stayed visible.'
-    $vm.Refresh()
-    if ($vm.HasExited) { throw 'Closing the launcher stopped QEMU.' }
-    Write-Host 'Verified YAML disk priority, direct QEMU startup, and separate session controls.'
+    Write-Host 'Verified bundled Tabby startup, disk priority, one VM, console I/O, resize, and shutdown.'
 } finally {
+    if ($pipe) { $pipe.Dispose() }
     foreach ($path in @($log, $qemuLog)) {
         if (Test-Path $path) { Get-Content $path }
     }
-    if ($vm -and -not $vm.HasExited) { Stop-Process -Id $vm.Id -Force }
-    if (-not $app.HasExited) { Stop-Process -Id $app.Id -Force }
+    foreach ($path in @($qemu, $program, $tabby)) {
+        Find-Program $path | Stop-Process -Force -ErrorAction SilentlyContinue
+    }
 }

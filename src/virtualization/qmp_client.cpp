@@ -97,3 +97,10 @@ bool request_powerdown(HANDLE pipe, HANDLE cancel)
     const char request[] = "{\"execute\":\"system_powerdown\",\"id\":2}\r\n";
     return write_vm_pipe(pipe, cancel, request, sizeof(request) - 1);
 }
+
+bool resize_console(HANDLE pipe, HANDLE cancel, uint32_t size)
+{
+    const auto request = "{\"execute\":\"qom-set\",\"arguments\":{\"path\":\"/chardevs/kapsel-shell\","
+        "\"property\":\"console-size\",\"value\":" + std::to_string(size) + "},\"id\":3}\r\n";
+    return write_vm_pipe(pipe, cancel, request.data(), static_cast<DWORD>(request.size()));
+}

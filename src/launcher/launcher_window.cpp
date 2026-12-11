@@ -23,7 +23,8 @@ bool exists(const std::wstring& path)
 }
 }
 
-LauncherWindow::LauncherWindow(std::wstring directory) : directory_(std::move(directory)),
+LauncherWindow::LauncherWindow(std::wstring directory, std::wstring console)
+    : directory_(std::move(directory)), console_(std::move(console)),
     settings_(read_settings(directory_)) {}
 
 bool LauncherWindow::create(HINSTANCE instance, const wchar_t* window_class)
@@ -54,8 +55,7 @@ int LauncherWindow::run()
     MSG message{};
     BOOL result;
     while ((result = GetMessageW(&message, nullptr, 0, 0)) > 0) {
-        if (dock_.is_dialog_message(message) ||
-            (window_ && IsWindowVisible(window_) && IsDialogMessageW(window_, &message))) continue;
+        if (window_ && IsWindowVisible(window_) && IsDialogMessageW(window_, &message)) continue;
         TranslateMessage(&message);
         DispatchMessageW(&message);
     }
@@ -144,10 +144,9 @@ bool LauncherWindow::draw_button(const DRAWITEMSTRUCT& button)
 void LauncherWindow::refresh()
 {
     const bool idle = state_ == VmState::Stopped;
-    const bool can_open = state_ == VmState::Running || state_ == VmState::Stopping ||
-                          state_ == VmState::StopTimeout;
+    const bool can_open = IsWindow(guest_window_);
     SetWindowTextW(buttons_[primary], idle ? (recovery_available_ ? L"从 ISO 启动" : L"启动虚拟机") :
-                   can_open ? L"打开虚拟机窗口" : L"正在启动…");
+                   can_open ? L"打开虚拟机窗口" : state_ == VmState::Running ? L"终端已打开" : status_.c_str());
     EnableWindow(buttons_[primary], idle || can_open);
     SetWindowTextW(buttons_[stop], state_ == VmState::StopTimeout ? L"强制关闭…" :
                    state_ == VmState::Stopping ? L"正在关机…" : L"关机");
@@ -161,10 +160,11 @@ void LauncherWindow::start(bool recover)
     guest_window_ = nullptr;
     dismissed_ = false;
     recovery_available_ = false;
-    if (session_->start(settings_, recover)) {
+    settings_ = read_settings(directory_);
+    if (session_->start(settings_, recover, console_)) {
         state_ = VmState::Starting;
         status_ = L"正在启动虚拟机…";
-        SetTimer(window_, startup_timer, 1200, nullptr);
+        if (console_.empty() || recover) SetTimer(window_, startup_timer, 1200, nullptr);
     } else {
         status_ = L"无法启动后台会话";
         ShowWindow(window_, SW_RESTORE);
@@ -183,20 +183,16 @@ void LauncherWindow::show_guest() const
 
 void LauncherWindow::session_message(VmState state, LPARAM detail)
 {
-    state_ = state == VmState::RunningTerminal ? VmState::Running : state;
+    state_ = state;
     switch (state) {
     case VmState::Preparing: status_ = L"正在准备虚拟硬盘…"; break;
     case VmState::Starting: status_ = L"正在启动虚拟机…"; break;
-    case VmState::Running:
-    case VmState::RunningTerminal: {
+    case VmState::Running: {
         KillTimer(window_, startup_timer);
         guest_window_ = reinterpret_cast<HWND>(detail);
         status_ = L"虚拟机运行中";
-        RECT origin{};
-        if (IsWindowVisible(window_)) GetWindowRect(buttons_[primary], &origin);
         ShowWindow(window_, SW_HIDE);
         show_guest();
-        if (state == VmState::RunningTerminal) dock_.attach(window_, guest_window_, origin);
         break;
     }
     case VmState::Stopping:
@@ -208,10 +204,9 @@ void LauncherWindow::session_message(VmState state, LPARAM detail)
         break;
     case VmState::Stopped:
         KillTimer(window_, startup_timer);
-        dock_.detach();
         guest_window_ = nullptr;
         if (!detail || detail == ERROR_CANCELLED) {
-            if (dismissed_ || !IsWindowVisible(window_)) {
+            if (!console_.empty() || dismissed_ || !IsWindowVisible(window_)) {
                 DestroyWindow(window_);
                 return;
             }
@@ -282,7 +277,6 @@ LRESULT LauncherWindow::handle(UINT message, WPARAM param, LPARAM data)
     case SHOW_LAUNCHER:
         dismissed_ = false;
         ShowWindow(window_, SW_RESTORE);
-        dock_.refresh();
         SetForegroundWindow(window_);
         return 0;
     case ACTIVATE_SESSION:
@@ -298,22 +292,17 @@ LRESULT LauncherWindow::handle(UINT message, WPARAM param, LPARAM data)
             return 0;
         }
         break;
-    case GUEST_WINDOW_CHANGED:
-        if (reinterpret_cast<HWND>(param) == guest_window_) dock_.refresh();
-        return 0;
     case GUEST_COMMAND:
         switch (param) {
         case 1: return handle(SHOW_LAUNCHER, 0, 0);
         case 2:
             dismissed_ = false;
             ShowWindow(window_, SW_RESTORE);
-            dock_.refresh();
             SetForegroundWindow(window_);
             return handle(WM_COMMAND, 200 + settings, 0);
         case 3:
             dismissed_ = false;
             ShowWindow(window_, SW_RESTORE);
-            dock_.refresh();
             SetForegroundWindow(window_);
             show_logs();
             return 0;
@@ -377,13 +366,11 @@ LRESULT LauncherWindow::handle(UINT message, WPARAM param, LPARAM data)
         if (state_ != VmState::Stopped) {
             dismissed_ = true;
             ShowWindow(window_, SW_HIDE);
-            dock_.refresh();
         } else {
             DestroyWindow(window_);
         }
         return 0;
     case WM_DESTROY:
-        dock_.detach();
         if (label_) DeleteObject(label_);
         if (title_) DeleteObject(title_);
         if (wordmark_) DeleteObject(wordmark_);

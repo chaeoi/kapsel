@@ -1,14 +1,14 @@
 #pragma once
 
 #include "settings.h"
-#include "session_dock.h"
+#include "window_messages.h"
 
 #include <array>
 #include <memory>
 
 class LauncherWindow {
 public:
-    explicit LauncherWindow(std::wstring directory);
+    LauncherWindow(std::wstring directory, std::wstring console);
     bool create(HINSTANCE instance, const wchar_t* window_class);
     int run();
 
@@ -27,6 +27,7 @@ private:
     void show_logs() const;
 
     std::wstring directory_;
+    std::wstring console_;
     VmOptions settings_;
     HWND window_{};
     HWND guest_window_{};
@@ -37,7 +38,6 @@ private:
     HFONT wordmark_{};
     unsigned dpi_ = 96;
     std::unique_ptr<VmSession> session_;
-    SessionDock dock_;
     bool acrylic_ = false;
     VmState state_ = VmState::Stopped;
     bool dismissed_ = false;

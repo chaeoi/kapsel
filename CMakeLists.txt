@@ -30,7 +30,6 @@ add_subdirectory("${libyaml_SOURCE_DIR}" "${libyaml_BINARY_DIR}" EXCLUDE_FROM_AL
 add_executable(Kapsel WIN32
     src/launcher/main.cpp
     src/launcher/launcher_window.cpp
-    src/launcher/session_dock.cpp
     src/launcher/window_style.cpp
     src/launcher/settings.cpp
     src/diagnostics/session_log.cpp

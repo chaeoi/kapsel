@@ -3,7 +3,7 @@
 #include <windows.h>
 #include <string>
 
-enum class VmState { Preparing, Starting, Running, RunningTerminal, Stopping, StopTimeout, Stopped };
+enum class VmState { Preparing, Starting, Running, Stopping, StopTimeout, Stopped };
 
 struct VmOptions {
     unsigned cpus = 1;
@@ -19,7 +19,7 @@ class VmSession {
 public:
     VmSession(HWND window, const std::wstring& directory);
     ~VmSession();
-    bool start(VmOptions options, bool recover = false);
+    bool start(VmOptions options, bool recover, const std::wstring& console);
     void shutdown(bool force);
     bool active() const;
     std::wstring log_folder() const;
@@ -42,6 +42,7 @@ private:
     bool offer_iso_ = false;
     VmOptions options_;
     bool recover_ = false;
+    std::wstring console_;
     HANDLE thread_ = nullptr;
     HANDLE command_ = nullptr;
     HANDLE abort_ = nullptr;

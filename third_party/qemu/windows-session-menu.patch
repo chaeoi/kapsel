@@ -1,0 +1,77 @@
+--- a/ui/sdl2.c
++++ b/ui/sdl2.c
+@@ -35,6 +35,10 @@
+ #include "qemu/log.h"
+ #include "qemu-main.h"
+ 
++#ifdef _WIN32
++#include <commctrl.h>
++#endif
++
+ #ifdef CONFIG_X11
+ #include <X11/Xlib.h>
+ #endif
+@@ -80,6 +84,51 @@
+     return NULL;
+ }
+ 
++#ifdef _WIN32
++static LRESULT CALLBACK kapsel_system_menu(HWND window, UINT msg, WPARAM wp,
++                                           LPARAM lp, UINT_PTR id, DWORD_PTR data)
++{
++    if (msg == WM_SYSCOMMAND && wp >= 0x100 && wp <= 0x130 &&
++        (wp & 0x0f) == 0) {
++        HWND controller = (HWND)data;
++        DWORD pid = 0;
++        GetWindowThreadProcessId(controller, &pid);
++        if (pid) {
++            AllowSetForegroundWindow(pid);
++            PostMessageW(controller, WM_APP + 3, (wp - 0x100) / 16 + 1, 0);
++        }
++        return 0;
++    }
++    if (msg == WM_NCDESTROY) {
++        RemoveWindowSubclass(window, kapsel_system_menu, id);
++    }
++    return DefSubclassProc(window, msg, wp, lp);
++}
++
++static void kapsel_add_system_menu(SDL_Window *display)
++{
++    const char *controller = getenv("KAPSEL_CONTROL_WINDOW");
++    SDL_SysWMinfo info;
++
++    SDL_VERSION(&info.version);
++    if (!controller || !SDL_GetWindowWMInfo(display, &info) ||
++        info.subsystem != SDL_SYSWM_WINDOWS) {
++        return;
++    }
++    const DWORD_PTR handle = g_ascii_strtoull(controller, NULL, 10);
++    HWND window = info.info.win.window;
++    HMENU menu = GetSystemMenu(window, FALSE);
++    if (!menu || !SetWindowSubclass(window, kapsel_system_menu, 1, handle)) {
++        return;
++    }
++    InsertMenuW(menu, 0, MF_BYPOSITION | MF_STRING, 0x100, L"打开 Kapsel 启动器");
++    InsertMenuW(menu, 1, MF_BYPOSITION | MF_STRING, 0x110, L"设置");
++    InsertMenuW(menu, 2, MF_BYPOSITION | MF_STRING, 0x120, L"日志");
++    InsertMenuW(menu, 3, MF_BYPOSITION | MF_STRING, 0x130, L"关机");
++    InsertMenuW(menu, 4, MF_BYPOSITION | MF_SEPARATOR, 0, NULL);
++}
++#endif
++
+ void sdl2_window_create(struct sdl2_console *scon)
+ {
+     int flags = 0;
+@@ -131,6 +180,11 @@
+         scon->real_renderer = SDL_CreateRenderer(scon->real_window, -1, 0);
+     }
+ 
++#ifdef _WIN32
++    if (scon->idx == 0) {
++        kapsel_add_system_menu(scon->real_window);
++    }
++#endif
+     sdl_update_caption(scon);
+ }
+ 

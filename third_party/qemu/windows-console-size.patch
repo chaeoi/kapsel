@@ -1,0 +1,211 @@
+--- a/include/chardev/char.h
++++ b/include/chardev/char.h
+@@ -23,4 +23,5 @@
+     CHR_EVENT_MUX_IN, /* mux-focus was set to this terminal */
+     CHR_EVENT_MUX_OUT, /* mux-focus will move on */
++    CHR_EVENT_RESIZE, /* console geometry changed */
+     CHR_EVENT_CLOSED /* connection closed.  NOTE: currently this event
+                       * is only bound to the read port of the chardev.
+@@ -62,4 +63,6 @@
+     QemuMutex chr_write_lock;
+     CharFrontend *fe;
++    uint16_t console_cols;
++    uint16_t console_rows;
+     char *label;
+     int logfd;
+--- a/include/hw/virtio/virtio-serial.h
++++ b/include/hw/virtio/virtio-serial.h
+@@ -206,4 +206,6 @@
+  * Send data to Guest
+  */
++void virtio_serial_resize(VirtIOSerialPort *port, uint16_t cols, uint16_t rows);
++
+ ssize_t virtio_serial_write(VirtIOSerialPort *port, const uint8_t *buf,
+                             size_t size);
+--- a/hw/char/virtio-serial-bus.c
++++ b/hw/char/virtio-serial-bus.c
+@@ -261,4 +261,25 @@
+ }
+
++void virtio_serial_resize(VirtIOSerialPort *port, uint16_t cols, uint16_t rows)
++{
++    VirtIODevice *vdev = VIRTIO_DEVICE(port->vser);
++    struct {
++        struct virtio_console_control header;
++        uint16_t cols;
++        uint16_t rows;
++    } packet = {0};
++
++    if (!port->guest_connected || !cols || !rows ||
++        !virtio_vdev_has_feature(vdev, VIRTIO_CONSOLE_F_SIZE) ||
++        !use_multiport(port->vser)) {
++        return;
++    }
++    virtio_stl_p(vdev, &packet.header.id, port->id);
++    virtio_stw_p(vdev, &packet.header.event, VIRTIO_CONSOLE_RESIZE);
++    virtio_stw_p(vdev, &packet.cols, cols);
++    virtio_stw_p(vdev, &packet.rows, rows);
++    send_control_msg(port->vser, &packet, sizeof(packet));
++}
++
+ /* Functions for use inside qemu to open and read from/write to ports */
+ int virtio_serial_open(VirtIOSerialPort *port)
+@@ -541,4 +562,5 @@
+     if (vser->bus.max_nr_ports > 1) {
+         virtio_add_feature(&features, VIRTIO_CONSOLE_F_MULTIPORT);
++        virtio_add_feature(&features, VIRTIO_CONSOLE_F_SIZE);
+     }
+     return features;
+--- a/hw/char/virtio-console.c
++++ b/hw/char/virtio-console.c
+@@ -108,4 +108,12 @@
+ }
+
++static void resize_guest_console(VirtConsole *vcon)
++{
++    uint16_t cols, rows;
++
++    qemu_chr_fe_get_console_size(&vcon->chr, &cols, &rows);
++    virtio_serial_resize(VIRTIO_SERIAL_PORT(vcon), cols, rows);
++}
++
+ /* Callback function that's called when the guest opens/closes the port */
+ static void set_guest_connected(VirtIOSerialPort *port, int guest_connected)
+@@ -117,4 +125,6 @@
+     if (!k->is_console) {
+         qemu_chr_fe_set_open(&vcon->chr, guest_connected);
++    } else if (guest_connected) {
++        resize_guest_console(vcon);
+     }
+
+@@ -163,4 +173,5 @@
+         virtio_serial_close(port);
+         break;
++    case CHR_EVENT_RESIZE:
+     case CHR_EVENT_BREAK:
+     case CHR_EVENT_MUX_IN:
+@@ -171,4 +182,11 @@
+ }
+
++static void chr_console_event(void *opaque, QEMUChrEvent event)
++{
++    if (event == CHR_EVENT_RESIZE) {
++        resize_guest_console(opaque);
++    }
++}
++
+ static int chr_be_change(void *opaque)
+ {
+@@ -179,5 +197,5 @@
+     if (k->is_console) {
+         qemu_chr_fe_set_handlers(&vcon->chr, chr_can_read, chr_read,
+-                                 NULL, chr_be_change, vcon, NULL, true);
++                                 chr_console_event, chr_be_change, vcon, NULL, true);
+     } else {
+         qemu_chr_fe_set_handlers(&vcon->chr, chr_can_read, chr_read,
+@@ -207,5 +225,5 @@
+
+         qemu_chr_fe_set_handlers(&vcon->chr, chr_can_read, chr_read,
+-                                 k->is_console ? NULL : chr_event,
++                                 k->is_console ? chr_console_event : chr_event,
+                                  chr_be_change, vcon, NULL, false);
+     } else {
+@@ -239,5 +257,5 @@
+         if (k->is_console) {
+             qemu_chr_fe_set_handlers(&vcon->chr, chr_can_read, chr_read,
+-                                     NULL, chr_be_change,
++                                     chr_console_event, chr_be_change,
+                                      vcon, NULL, true);
+             virtio_serial_open(port);
+--- a/include/chardev/char-fe.h
++++ b/include/chardev/char-fe.h
+@@ -56,4 +56,5 @@
+  */
+ Chardev *qemu_chr_fe_get_driver(CharFrontend *c);
++void qemu_chr_fe_get_console_size(CharFrontend *c, uint16_t *cols, uint16_t *rows);
+
+ /**
+--- a/chardev/char-fe.c
++++ b/chardev/char-fe.c
+@@ -180,4 +180,10 @@
+ }
+
++void qemu_chr_fe_get_console_size(CharFrontend *c, uint16_t *cols, uint16_t *rows)
++{
++    *cols = c->chr ? c->chr->console_cols : 0;
++    *rows = c->chr ? c->chr->console_rows : 0;
++}
++
+ bool qemu_chr_fe_backend_connected(CharFrontend *c)
+ {
+--- a/chardev/char.c
++++ b/chardev/char.c
+@@ -73,9 +73,10 @@
+             s->be_open = 0;
+             break;
+-    case CHR_EVENT_BREAK:
+-    case CHR_EVENT_MUX_IN:
+-    case CHR_EVENT_MUX_OUT:
+-        /* Ignore */
+-        break;
++        case CHR_EVENT_RESIZE:
++        case CHR_EVENT_BREAK:
++        case CHR_EVENT_MUX_IN:
++        case CHR_EVENT_MUX_OUT:
++            /* Ignore */
++            break;
+     }
+
+--- a/monitor/qmp.c
++++ b/monitor/qmp.c
+@@ -660,4 +660,5 @@
+         }
+         break;
++    case CHR_EVENT_RESIZE:
+     case CHR_EVENT_BREAK:
+     case CHR_EVENT_MUX_IN:
+--- a/monitor/hmp.c
++++ b/monitor/hmp.c
+@@ -1585,4 +1585,5 @@
+         break;
+
++    case CHR_EVENT_RESIZE:
+     case CHR_EVENT_BREAK:
+         /* Ignored */
+--- a/chardev/char.c
++++ b/chardev/char.c
+@@ -31,6 +31,7 @@
+ #include "qemu/qemu-print.h"
+ #include "chardev/char.h"
+ #include "qapi/error.h"
++#include "qapi/visitor.h"
+ #include "qapi/qapi-commands-char.h"
+ #include "qapi/qmp/qerror.h"
+ #include "system/replay.h"
+@@ -332,10 +333,26 @@
+     return len;
+ }
+ 
++static void char_set_console_size(Object *obj, Visitor *v, const char *name,
++                                  void *opaque, Error **errp)
++{
++    Chardev *chr = CHARDEV(obj);
++    uint32_t size;
++
++    if (!visit_type_uint32(v, name, &size, errp)) {
++        return;
++    }
++    chr->console_cols = size >> 16;
++    chr->console_rows = size & 0xffff;
++    qemu_chr_be_event(chr, CHR_EVENT_RESIZE);
++}
++
+ static void char_class_init(ObjectClass *oc, const void *data)
+ {
+     ChardevClass *cc = CHARDEV_CLASS(oc);
+ 
++    object_class_property_add(oc, "console-size", "uint32",
++                              NULL, char_set_console_size, NULL, NULL);
+     cc->chr_write = null_chr_write;
+     cc->chr_be_event = chr_be_event;
+ }
