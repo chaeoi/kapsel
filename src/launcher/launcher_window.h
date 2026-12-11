@@ -1,14 +1,14 @@
 #pragma once
 
 #include "settings.h"
-#include "window_messages.h"
+#include "windows/title_bar.h"
 
 #include <array>
 #include <memory>
 
 class LauncherWindow {
 public:
-    LauncherWindow(std::wstring directory, std::wstring console);
+    explicit LauncherWindow(std::wstring directory);
     bool create(HINSTANCE instance, const wchar_t* window_class);
     int run();
 
@@ -24,10 +24,10 @@ private:
     void start(bool recover = false);
     void session_message(VmState state, LPARAM detail);
     void show_guest() const;
-    void show_logs() const;
+    void show_logs(HWND owner) const;
+    void open_settings(HWND owner);
 
     std::wstring directory_;
-    std::wstring console_;
     VmOptions settings_;
     HWND window_{};
     HWND guest_window_{};
@@ -38,7 +38,6 @@ private:
     HFONT wordmark_{};
     unsigned dpi_ = 96;
     std::unique_ptr<VmSession> session_;
-    bool acrylic_ = false;
     VmState state_ = VmState::Stopped;
     bool dismissed_ = false;
     bool recovery_available_ = false;

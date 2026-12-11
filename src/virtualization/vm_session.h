@@ -19,7 +19,7 @@ class VmSession {
 public:
     VmSession(HWND window, const std::wstring& directory);
     ~VmSession();
-    bool start(VmOptions options, bool recover, const std::wstring& console);
+    bool start(VmOptions options, bool recover = false);
     void shutdown(bool force);
     bool active() const;
     std::wstring log_folder() const;
@@ -42,7 +42,6 @@ private:
     bool offer_iso_ = false;
     VmOptions options_;
     bool recover_ = false;
-    std::wstring console_;
     HANDLE thread_ = nullptr;
     HANDLE command_ = nullptr;
     HANDLE abort_ = nullptr;

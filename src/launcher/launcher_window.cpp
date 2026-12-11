@@ -7,15 +7,16 @@
 #include <utility>
 
 namespace {
-constexpr COLORREF surface = RGB(12, 24, 29);
-constexpr COLORREF panel = RGB(21, 39, 44);
-constexpr COLORREF mint = RGB(181, 230, 213);
-constexpr COLORREF muted = RGB(171, 193, 192);
-constexpr COLORREF ink = RGB(18, 37, 37);
+constexpr COLORREF surface = KAPSEL_TITLE_BG;
+constexpr COLORREF panel = RGB(25, 25, 25);
+constexpr COLORREF accent = RGB(172, 210, 230);
+constexpr COLORREF muted = RGB(171, 171, 171);
+constexpr COLORREF ink = RGB(21, 26, 29);
 constexpr int client_width = 500;
 constexpr int client_height = 295;
 enum Button : unsigned { primary, settings, logs, stop };
 constexpr UINT_PTR startup_timer = 1;
+constexpr COLORREF text_color = RGB(222, 222, 222);
 
 bool exists(const std::wstring& path)
 {
@@ -23,8 +24,7 @@ bool exists(const std::wstring& path)
 }
 }
 
-LauncherWindow::LauncherWindow(std::wstring directory, std::wstring console)
-    : directory_(std::move(directory)), console_(std::move(console)),
+LauncherWindow::LauncherWindow(std::wstring directory) : directory_(std::move(directory)),
     settings_(read_settings(directory_)) {}
 
 bool LauncherWindow::create(HINSTANCE instance, const wchar_t* window_class)
@@ -46,6 +46,15 @@ bool LauncherWindow::create(HINSTANCE instance, const wchar_t* window_class)
     if (!CreateWindowExW(0, window_class, L"Kapsel", style, CW_USEDEFAULT, CW_USEDEFAULT,
                          size.right - size.left, size.bottom - size.top,
                          nullptr, nullptr, instance, this)) return false;
+    if (kapsel_install_title_bar(window_, FALSE)) {
+        RECT client{};
+        RECT frame{};
+        GetClientRect(window_, &client);
+        GetWindowRect(window_, &frame);
+        SetWindowPos(window_, nullptr, 0, 0, frame.right - frame.left,
+            frame.bottom - frame.top + px(client_height) - client.bottom,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
     start();
     return true;
 }
@@ -98,17 +107,16 @@ void LauncherWindow::paint()
 {
     PAINTSTRUCT ps{};
     HDC dc = BeginPaint(window_, &ps);
-    fill_rect(dc, ps.rcPaint, acrylic_ ? RGB(0, 0, 0) : surface);
+    fill_rect(dc, ps.rcPaint, surface);
     DrawIconEx(dc, px(25), px(19), mark_, px(35), px(35), 0, nullptr, DI_NORMAL);
-    draw_label(dc, L"Kapsel", {px(68), px(18), px(215), px(56)}, wordmark_, glass_text);
+    draw_label(dc, L"Kapsel", {px(68), px(18), px(215), px(56)}, wordmark_, text_color);
 
-    round_rect(dc, {px(25), px(70), px(474), px(230)}, panel, glass_border, px(22));
-    fill_rect(dc, {px(66), px(71), px(433), px(72)}, RGB(105, 139, 141));
-    draw_label(dc, L"虚拟机", {px(47), px(89), px(450), px(139)}, title_, glass_text);
-    draw_label(dc, L"启动配置 · kapsel.yml", {px(49), px(140), px(450), px(165)}, label_, muted);
+    round_rect(dc, {px(25), px(70), px(474), px(230)}, panel, RGB(48, 48, 48), px(22));
+    draw_label(dc, L"虚拟机", {px(47), px(89), px(450), px(139)}, title_, text_color);
+    draw_label(dc, L"kapsel.yml", {px(49), px(140), px(450), px(165)}, label_, muted);
 
     const COLORREF dot = state_ == VmState::StopTimeout ? RGB(247, 176, 92) :
-                         state_ == VmState::Stopped ? RGB(119, 153, 149) : mint;
+                         state_ == VmState::Stopped ? RGB(115, 115, 115) : accent;
     round_rect(dc, {px(27), px(255), px(36), px(264)}, dot, dot, px(9));
     draw_label(dc, status_.c_str(), {px(45), px(244), px(278), px(276)}, label_, muted);
     EndPaint(window_, &ps);
@@ -125,15 +133,15 @@ bool LauncherWindow::draw_button(const DRAWITEMSTRUCT& button)
     const bool destructive = action == stop && state_ == VmState::StopTimeout;
     const auto dc = button.hDC;
     RECT rect = button.rcItem;
-    fill_rect(dc, rect, main ? panel : acrylic_ ? RGB(0, 0, 0) : surface);
-    const auto base = main ? (disabled ? RGB(141, 168, 157) : pressed ? RGB(143, 197, 177) : mint) :
-                     destructive ? RGB(89, 51, 44) : pressed ? RGB(42, 66, 69) : panel;
+    fill_rect(dc, rect, main ? panel : surface);
+    const auto base = main ? (disabled ? RGB(134, 143, 148) : pressed ? RGB(147, 181, 199) : accent) :
+                     destructive ? RGB(89, 51, 44) : pressed ? RGB(43, 43, 43) : panel;
     if (pressed) InflateRect(&rect, -px(1), -px(1));
-    round_rect(dc, rect, base, main ? base : glass_border, px(main ? 18 : 14));
+    round_rect(dc, rect, base, main ? base : RGB(48, 48, 48), px(main ? 18 : 14));
     wchar_t text[48]{};
     GetWindowTextW(button.hwndItem, text, 48);
     draw_label(dc, text, rect, label_, main ? ink : destructive ? RGB(251, 195, 177) :
-               disabled ? muted : glass_text, DT_CENTER);
+               disabled ? muted : text_color, DT_CENTER);
     if (button.itemState & ODS_FOCUS) {
         InflateRect(&rect, -px(4), -px(4));
         DrawFocusRect(dc, &rect);
@@ -144,13 +152,18 @@ bool LauncherWindow::draw_button(const DRAWITEMSTRUCT& button)
 void LauncherWindow::refresh()
 {
     const bool idle = state_ == VmState::Stopped;
-    const bool can_open = IsWindow(guest_window_);
+    const bool can_open = state_ == VmState::Running || state_ == VmState::Stopping ||
+                          state_ == VmState::StopTimeout;
     SetWindowTextW(buttons_[primary], idle ? (recovery_available_ ? L"从 ISO 启动" : L"启动虚拟机") :
-                   can_open ? L"打开虚拟机窗口" : state_ == VmState::Running ? L"终端已打开" : status_.c_str());
+                   can_open ? L"打开虚拟机窗口" : L"正在启动…");
     EnableWindow(buttons_[primary], idle || can_open);
     SetWindowTextW(buttons_[stop], state_ == VmState::StopTimeout ? L"强制关闭…" :
                    state_ == VmState::Stopping ? L"正在关机…" : L"关机");
-    EnableWindow(buttons_[stop], state_ == VmState::Running || state_ == VmState::StopTimeout);
+    const bool can_stop = state_ == VmState::Running || state_ == VmState::StopTimeout;
+    EnableWindow(buttons_[stop], can_stop);
+    const HMENU menu = GetSystemMenu(window_, FALSE);
+    EnableMenuItem(menu, KAPSEL_OPEN, MF_BYCOMMAND | (idle || can_open ? MF_ENABLED : MF_GRAYED));
+    EnableMenuItem(menu, KAPSEL_SHUTDOWN, MF_BYCOMMAND | (can_stop ? MF_ENABLED : MF_GRAYED));
     InvalidateRect(window_, nullptr, FALSE);
 }
 
@@ -160,11 +173,10 @@ void LauncherWindow::start(bool recover)
     guest_window_ = nullptr;
     dismissed_ = false;
     recovery_available_ = false;
-    settings_ = read_settings(directory_);
-    if (session_->start(settings_, recover, console_)) {
+    if (session_->start(settings_, recover)) {
         state_ = VmState::Starting;
         status_ = L"正在启动虚拟机…";
-        if (console_.empty() || recover) SetTimer(window_, startup_timer, 1200, nullptr);
+        SetTimer(window_, startup_timer, 1200, nullptr);
     } else {
         status_ = L"无法启动后台会话";
         ShowWindow(window_, SW_RESTORE);
@@ -206,7 +218,7 @@ void LauncherWindow::session_message(VmState state, LPARAM detail)
         KillTimer(window_, startup_timer);
         guest_window_ = nullptr;
         if (!detail || detail == ERROR_CANCELLED) {
-            if (!console_.empty() || dismissed_ || !IsWindowVisible(window_)) {
+            if (dismissed_ || !IsWindowVisible(window_)) {
                 DestroyWindow(window_);
                 return;
             }
@@ -230,11 +242,11 @@ void LauncherWindow::session_message(VmState state, LPARAM detail)
     refresh();
 }
 
-void LauncherWindow::show_logs() const
+void LauncherWindow::show_logs(HWND owner) const
 {
     const auto folder = session_->log_folder();
     if (!exists(folder)) {
-        MessageBoxW(window_, L"启动虚拟机后可以在这里查看日志。", L"日志", MB_OK | MB_ICONINFORMATION);
+        MessageBoxW(owner, L"启动虚拟机后可以在这里查看日志。", L"日志", MB_OK | MB_ICONINFORMATION);
         return;
     }
     HMENU menu = CreatePopupMenu();
@@ -244,12 +256,24 @@ void LauncherWindow::show_logs() const
     AppendMenuW(menu, MF_STRING, 3, L"打开日志目录");
     RECT anchor{};
     GetWindowRect(buttons_[logs], &anchor);
+    POINT cursor{anchor.right, anchor.top};
+    if (owner != window_) GetCursorPos(&cursor);
     const auto choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_BOTTOMALIGN,
-                                      anchor.right, anchor.top, 0, window_, nullptr);
+                                      cursor.x, cursor.y, 0, owner, nullptr);
     DestroyMenu(menu);
     if (!choice) return;
     const auto path = choice == 1 ? folder + L"\\kapsel.log" : choice == 2 ? folder + L"\\qemu.log" : folder;
-    ShellExecuteW(window_, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    ShellExecuteW(owner, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+void LauncherWindow::open_settings(HWND owner)
+{
+    auto edited = settings_;
+    if (edit_settings(owner, directory_, edited)) {
+        settings_ = std::move(edited);
+        if (state_ == VmState::Stopped) status_ = L"设置已保存";
+        refresh();
+    }
 }
 
 LRESULT LauncherWindow::handle(UINT message, WPARAM param, LPARAM data)
@@ -257,7 +281,6 @@ LRESULT LauncherWindow::handle(UINT message, WPARAM param, LPARAM data)
     switch (message) {
     case WM_CREATE: {
         set_dpi(GetDpiForWindow(window_));
-        acrylic_ = apply_acrylic(window_);
         const auto instance = GetModuleHandleW(nullptr);
         mark_ = LoadIconW(instance, MAKEINTRESOURCEW(IDI_KAPSEL));
         session_ = std::make_unique<VmSession>(window_, directory_);
@@ -270,19 +293,25 @@ LRESULT LauncherWindow::handle(UINT message, WPARAM param, LPARAM data)
                 reinterpret_cast<HMENU>(200 + index), instance, nullptr);
             if (!buttons_[index]) return -1;
         }
+        const HMENU menu = GetSystemMenu(window_, FALSE);
+        InsertMenuW(menu, 0, MF_BYPOSITION | MF_STRING, KAPSEL_OPEN, L"打开虚拟机");
+        InsertMenuW(menu, 1, MF_BYPOSITION | MF_STRING, KAPSEL_SETTINGS, L"设置");
+        InsertMenuW(menu, 2, MF_BYPOSITION | MF_STRING, KAPSEL_LOGS, L"日志");
+        InsertMenuW(menu, 3, MF_BYPOSITION | MF_STRING, KAPSEL_SHUTDOWN, L"关机");
+        InsertMenuW(menu, 4, MF_BYPOSITION | MF_SEPARATOR, 0, nullptr);
         layout();
         refresh();
         return 0;
     }
-    case SHOW_LAUNCHER:
+    case KAPSEL_SHOW_LAUNCHER:
         dismissed_ = false;
         ShowWindow(window_, SW_RESTORE);
         SetForegroundWindow(window_);
         return 0;
-    case ACTIVATE_SESSION:
+    case KAPSEL_ACTIVATE_SESSION:
         if (state_ == VmState::Stopped && !IsWindowVisible(window_)) start();
         else if (IsWindow(guest_window_)) show_guest();
-        else handle(SHOW_LAUNCHER, 0, 0);
+        else handle(KAPSEL_SHOW_LAUNCHER, 0, 0);
         return 0;
     case WM_TIMER:
         if (param == startup_timer) {
@@ -292,25 +321,27 @@ LRESULT LauncherWindow::handle(UINT message, WPARAM param, LPARAM data)
             return 0;
         }
         break;
-    case GUEST_COMMAND:
-        switch (param) {
-        case 1: return handle(SHOW_LAUNCHER, 0, 0);
-        case 2:
-            dismissed_ = false;
-            ShowWindow(window_, SW_RESTORE);
-            SetForegroundWindow(window_);
-            return handle(WM_COMMAND, 200 + settings, 0);
-        case 3:
-            dismissed_ = false;
-            ShowWindow(window_, SW_RESTORE);
-            SetForegroundWindow(window_);
-            show_logs();
+    case KAPSEL_GUEST_COMMAND:
+        if (reinterpret_cast<HWND>(data) != guest_window_ || !IsWindow(guest_window_))
             return 0;
-        case 4:
-            dismissed_ = false;
-            return handle(WM_COMMAND, 200 + stop, 0);
+        switch (param) {
+        case KAPSEL_OPEN: return handle(KAPSEL_SHOW_LAUNCHER, 0, 0);
+        case KAPSEL_SETTINGS: open_settings(guest_window_); return 0;
+        case KAPSEL_LOGS: show_logs(guest_window_); return 0;
+        case KAPSEL_SHUTDOWN: break;
+        default: return 0;
         }
-        return 0;
+        dismissed_ = false;
+        return handle(WM_COMMAND, 200 + stop, 0);
+    case WM_SYSCOMMAND:
+        switch (param) {
+        case KAPSEL_OPEN: return handle(WM_COMMAND, 200 + primary, 0);
+        case KAPSEL_SETTINGS: open_settings(window_); return 0;
+        case KAPSEL_LOGS: show_logs(window_); return 0;
+        case KAPSEL_SHUTDOWN: return handle(WM_COMMAND, 200 + stop, 0);
+        case KAPSEL_SESSION_MENU: kapsel_show_session_menu(window_); return 0;
+        }
+        break;
     case VM_MESSAGE:
         session_message(static_cast<VmState>(param - 1), data);
         return 0;
@@ -338,16 +369,8 @@ LRESULT LauncherWindow::handle(UINT message, WPARAM param, LPARAM data)
             if (state_ == VmState::Stopped) start(recovery_available_);
             else show_guest();
             return 0;
-        case settings: {
-            auto edited = settings_;
-            if (edit_settings(window_, directory_, edited)) {
-                settings_ = std::move(edited);
-                if (state_ == VmState::Stopped) status_ = L"设置已保存";
-                refresh();
-            }
-            return 0;
-        }
-        case logs: show_logs(); return 0;
+        case settings: open_settings(window_); return 0;
+        case logs: show_logs(window_); return 0;
         case stop:
             if (state_ == VmState::Running) {
                 session_->shutdown(false);

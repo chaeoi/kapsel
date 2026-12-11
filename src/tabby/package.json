@@ -1,9 +1,0 @@
-{
-  "name": "tabby-kapsel",
-  "description": "Kapsel virtual machine console and hardware settings",
-  "version": "1.0.0",
-  "author": "Kapsel",
-  "keywords": ["tabby-builtin-plugin"],
-  "main": "index.cjs",
-  "private": true
-}

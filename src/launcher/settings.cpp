@@ -74,13 +74,12 @@ VmOptions read_settings(const std::wstring& directory)
     return settings;
 }
 
-bool write_settings(const std::wstring& directory, const VmOptions& settings)
+bool edit_settings(HWND owner, const std::wstring& directory, VmOptions& settings)
 {
+    if (DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_SETTINGS), owner,
+                        settings_dialog, reinterpret_cast<LPARAM>(&settings)) != IDOK)
+        return false;
     const auto path = directory + L"\\settings.ini";
-    for (const auto& field : fields) {
-        const auto number = settings.*field.member;
-        if (number < field.minimum || number > field.maximum) return false;
-    }
     for (const auto& field : fields) {
         const auto value = std::to_wstring(settings.*field.member);
         if (!WritePrivateProfileStringW(section, field.key, value.c_str(), path.c_str()))
@@ -88,11 +87,4 @@ bool write_settings(const std::wstring& directory, const VmOptions& settings)
     }
     return WritePrivateProfileStringW(section, L"whpx", settings.whpx ? L"1" : L"0", path.c_str()) &&
            WritePrivateProfileStringW(section, L"debug_log", settings.debug ? L"1" : L"0", path.c_str());
-}
-
-bool edit_settings(HWND owner, const std::wstring& directory, VmOptions& settings)
-{
-    return DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_SETTINGS), owner,
-                          settings_dialog, reinterpret_cast<LPARAM>(&settings)) == IDOK &&
-           write_settings(directory, settings);
 }

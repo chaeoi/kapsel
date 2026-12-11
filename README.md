@@ -10,10 +10,10 @@ Windows x64 便携虚拟机。解压后双击 `Kapsel.exe`，随包提供的 `ka
 
 | 操作 | 用法 |
 | --- | --- |
-| 启动 | 双击 `Kapsel.exe`，内置 Tabby 自动打开虚拟机终端。再次双击会切回当前窗口。 |
-| 调整终端 | 拖动窗口边缘会更新客户机的终端行列。可在 Tabby 的设置中调整字号、字体和主题。 |
-| 管理会话 | 左上角可打开终端或选择配置。右上角齿轮打开 Tabby 设置，在「虚拟机」页调整 CPU、内存、WHPX 和日志选项。 |
-| 关机 | 在终端内运行 `poweroff`、关闭终端标签，或在「虚拟机」设置页点击「关机」。客户机超过 10 秒仍未退出时，Kapsel 会提供强制关闭。 |
+| 启动 | 双击 `Kapsel.exe` 进入会话。再次双击会切回当前会话。 |
+| 调整终端 | 拖动窗口边缘会更新行列。可通过标题栏左侧的会话菜单调整字号，或按 `Ctrl+=`、`Ctrl+-`、`Ctrl+0`。 |
+| 管理会话 | 标题栏左侧提供启动器和会话菜单，右侧齿轮打开设置。会话菜单也可从 `Alt+Space` 打开。 |
+| 关机 | 在终端内运行 `poweroff`、在会话菜单点击「关机」，或关闭会话窗口。客户机超过 10 秒仍未退出时，启动器会提供强制关闭。 |
 
 默认使用 1 个虚拟 CPU、512 MiB 内存和用户态 NAT。随包提供的 Debian 磁盘容量为 4 GiB。「设置」可调整 CPU 数、内存，或选择优先使用 WHPX。WHPX 初始化失败时，QEMU 回退到 TCG。 [WHPX 文档](https://www.qemu.org/docs/master/system/whpx.html)
 
@@ -38,9 +38,9 @@ iso: images/debian-installer.iso
 disk_gib: 16
 ```
 
-安装镜像须能通过 x86-64 BIOS 启动，目标系统须支持 VirtIO 磁盘。安装过程和图形模式使用 QEMU 窗口，其系统菜单提供设置、日志和关机操作。使用 `display: terminal` 时，Tabby 通过 Windows 命名管道读写 VirtIO 控制台 `hvc0`，窗口尺寸由 Kapsel 通过 QMP 同步给客户机。 [QEMU 启动参数](https://www.qemu.org/docs/master/system/invocation.html)
+安装镜像须能通过 x86-64 BIOS 启动，目标系统须支持 VirtIO 磁盘。安装过程和新系统使用 QEMU 屏幕。使用 `display: terminal` 时，虚拟机通过 VirtIO 控制台 `hvc0` 输出。 [QEMU 启动参数](https://www.qemu.org/docs/master/system/invocation.html)
 
-`settings.ini` 保存虚拟硬件、加速和日志设置。Tabby 的外观与快捷键配置保存在 `runtime/tabby/data/`。
+`settings.ini` 保存虚拟硬件、加速和日志设置。
 
 ### 日志
 
@@ -72,17 +72,16 @@ python3 tools/package.py --qemu-runtime "$build_root/runtime" \
 
 | 路径 | 职责 |
 | --- | --- |
-| `src/launcher/` | 应用入口、图形模式管理和设置读写 |
-| `src/tabby/` | Tabby 的 Kapsel 配置、终端会话和虚拟机设置页 |
+| `src/launcher/` | Win32 启动器和设置 |
+| `src/windows/` | 启动器与 QEMU 共享的标题栏及会话菜单 |
 | `src/virtualization/` | 磁盘、QEMU 进程和关机状态 |
 | `src/diagnostics/` | 日志格式、级别和轮换 |
 | `images/debian/` | Debian 软件包和启动配置 |
-| `third_party/qemu/` | QEMU 版本锁、设备清单和 Windows 集成补丁 |
-| `third_party/tabby/` | Tabby 便携包版本锁和 MIT 许可证 |
+| `third_party/qemu/` | QEMU 版本锁、设备清单和终端补丁 |
 | `packaging/windows/` | Windows 工具链和应用资源 |
 | `tools/`、`tests/` | 构建、打包、验收和发布 |
 
-打包时下载并校验锁定版本的 Tabby Windows x64 便携包。已有下载可通过 `--tabby-archive PATH` 指定。 [Tabby 1.0.230](https://github.com/Eugeny/tabby/releases/tag/v1.0.230)
+标题栏布局和窗口按钮图形移植自 Tabby，MIT 许可证随包提供。 [Tabby 标题栏源码](https://github.com/Eugeny/tabby/tree/v1.0.230/tabby-core/src/components)
 
 GitHub Actions 从源码构建 QEMU，在临时写入层验证 Debian 启动、持久化和 NAT，再在 Windows 检查解压后的便携包。通过检查的 `main` 构建会发布 ZIP、QEMU 源码归档和 SHA-256 校验文件。
 

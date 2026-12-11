@@ -1,6 +1,223 @@
+--- a/ui/meson.build
++++ b/ui/meson.build
+@@ -168,6 +168,9 @@
+     'sdl2-input.c',
+     'sdl2.c',
+   ))
++  if host_os == 'windows'
++    sdl_ss.add(files('title_bar.c'))
++  endif
+   sdl_ss.add(when: opengl, if_true: files('sdl2-gl.c'))
+   sdl_ss.add(when: x11, if_true: files('x_keymap.c'))
+   ui_modules += {'sdl' : sdl_ss}
 --- a/ui/sdl2.c
 +++ b/ui/sdl2.c
-@@ -639,13 +639,14 @@
+@@ -35,6 +35,11 @@
+ #include "qemu/log.h"
+ #include "qemu-main.h"
+ 
++#ifdef _WIN32
++#include <commctrl.h>
++#include "title_bar.h"
++#endif
++
+ #ifdef CONFIG_X11
+ #include <X11/Xlib.h>
+ #endif
+@@ -80,6 +85,114 @@
+     return NULL;
+ }
+ 
++
++#ifdef _WIN32
++static HWND kapsel_controller(void)
++{
++    const char *controller = getenv("KAPSEL_CONTROL_WINDOW");
++
++    return controller ? (HWND)(uintptr_t)g_ascii_strtoull(controller, NULL, 10) : NULL;
++}
++
++static void kapsel_fit_terminal(struct sdl2_console *scon)
++{
++    int width, height;
++    if (SDL_GetRendererOutputSize(scon->real_renderer, &width, &height) == 0 &&
++        width > 0 && height > 0) {
++        SDL_SysWMinfo info;
++        UINT dpi = USER_DEFAULT_SCREEN_DPI;
++
++        SDL_VERSION(&info.version);
++        if (SDL_GetWindowWMInfo(scon->real_window, &info) &&
++            info.subsystem == SDL_SYSWM_WINDOWS) {
++            UINT (WINAPI *get_dpi_for_window)(HWND) =
++                (void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow");
++            UINT window_dpi = get_dpi_for_window ? get_dpi_for_window(info.info.win.window) : 0;
++
++            dpi = window_dpi ? window_dpi : dpi;
++        }
++        qemu_console_set_viewport(scon->dcl.con, width, height,
++                                  MulDiv(scon->font_pixels, dpi, USER_DEFAULT_SCREEN_DPI));
++    }
++}
++
++static void kapsel_zoom_font(struct sdl2_console *scon, int delta)
++{
++    const int pixels = delta ? CLAMP(scon->font_pixels + delta, 10, 28) : 16;
++    if (pixels != scon->font_pixels) {
++        scon->font_pixels = pixels;
++        kapsel_fit_terminal(scon);
++    }
++}
++
++static LRESULT CALLBACK kapsel_system_menu(HWND window, UINT message, WPARAM action,
++                                           LPARAM data, UINT_PTR id, DWORD_PTR context)
++{
++    struct sdl2_console *scon = (struct sdl2_console *)context;
++    if (message == WM_SYSCOMMAND) {
++        switch (action & 0xfff0) {
++        case KAPSEL_FONT_IN:
++        case KAPSEL_FONT_OUT:
++        case KAPSEL_FONT_RESET:
++            kapsel_zoom_font(scon, (action & 0xfff0) == KAPSEL_FONT_IN ? 2 :
++                                   (action & 0xfff0) == KAPSEL_FONT_OUT ? -2 : 0);
++            return 0;
++        case KAPSEL_SESSION_MENU:
++            kapsel_show_session_menu(window);
++            return 0;
++        case KAPSEL_OPEN:
++        case KAPSEL_SETTINGS:
++        case KAPSEL_LOGS:
++        case KAPSEL_SHUTDOWN: {
++            HWND launcher = kapsel_controller();
++            DWORD pid = 0;
++            GetWindowThreadProcessId(launcher, &pid);
++            if (pid) {
++                AllowSetForegroundWindow(pid);
++                PostMessageW(launcher, KAPSEL_GUEST_COMMAND, action & 0xfff0, (LPARAM)window);
++            }
++            return 0;
++        }
++        }
++    }
++    if (message == WM_DPICHANGED && !qemu_console_is_graphic(scon->dcl.con)) {
++        scon->viewport_pending = true;
++    }
++    if (message == WM_NCDESTROY) {
++        RemoveWindowSubclass(window, kapsel_system_menu, id);
++    }
++    return DefSubclassProc(window, message, action, data);
++}
++
++static void kapsel_add_system_menu(struct sdl2_console *scon)
++{
++    SDL_SysWMinfo info;
++    SDL_VERSION(&info.version);
++    if (!SDL_GetWindowWMInfo(scon->real_window, &info) || info.subsystem != SDL_SYSWM_WINDOWS) {
++        return;
++    }
++    HWND window = info.info.win.window;
++    HMENU menu = GetSystemMenu(window, FALSE);
++    if (!menu || !SetWindowSubclass(window, kapsel_system_menu, 1, (DWORD_PTR)scon)) {
++        return;
++    }
++    InsertMenuW(menu, 0, MF_BYPOSITION | MF_STRING, KAPSEL_OPEN, L"打开 Kapsel 启动器");
++    InsertMenuW(menu, 1, MF_BYPOSITION | MF_STRING, KAPSEL_SETTINGS, L"设置");
++    InsertMenuW(menu, 2, MF_BYPOSITION | MF_STRING, KAPSEL_LOGS, L"日志");
++    InsertMenuW(menu, 3, MF_BYPOSITION | MF_STRING, KAPSEL_SHUTDOWN, L"关机");
++    int offset = 4;
++    if (!qemu_console_is_graphic(scon->dcl.con)) {
++        InsertMenuW(menu, offset++, MF_BYPOSITION | MF_STRING, KAPSEL_FONT_IN, L"放大字号");
++        InsertMenuW(menu, offset++, MF_BYPOSITION | MF_STRING, KAPSEL_FONT_OUT, L"缩小字号");
++        InsertMenuW(menu, offset++, MF_BYPOSITION | MF_STRING, KAPSEL_FONT_RESET, L"重置字号");
++    }
++    InsertMenuW(menu, offset, MF_BYPOSITION | MF_SEPARATOR, 0, NULL);
++    if (kapsel_controller()) {
++        kapsel_install_title_bar(window, TRUE);
++    }
++}
++#endif
++
+ void sdl2_window_create(struct sdl2_console *scon)
+ {
+     int flags = 0;
+@@ -131,6 +244,15 @@
+         scon->real_renderer = SDL_CreateRenderer(scon->real_window, -1, 0);
+     }
+ 
++#ifdef _WIN32
++    scon->font_pixels = 16;
++    if (scon->idx == 0) {
++        kapsel_add_system_menu(scon);
++    }
++    if (!qemu_console_is_graphic(scon->dcl.con)) {
++        SDL_SetWindowMinimumSize(scon->real_window, 480, 300);
++    }
++#endif
+     sdl_update_caption(scon);
+ }
+ 
+@@ -201,12 +323,11 @@
+     }
+ 
+     if (qemu_name) {
+-        snprintf(win_title, sizeof(win_title), "QEMU (%s-%d)%s", qemu_name,
+-                 scon->idx, status);
+-        snprintf(icon_title, sizeof(icon_title), "QEMU (%s)", qemu_name);
++        snprintf(win_title, sizeof(win_title), "Kapsel - %s%s", qemu_name, status);
++        snprintf(icon_title, sizeof(icon_title), "Kapsel (%s)", qemu_name);
+     } else {
+-        snprintf(win_title, sizeof(win_title), "QEMU%s", status);
+-        snprintf(icon_title, sizeof(icon_title), "QEMU");
++        snprintf(win_title, sizeof(win_title), "Kapsel%s", status);
++        snprintf(icon_title, sizeof(icon_title), "Kapsel");
+     }
+ 
+     if (scon->real_window) {
+@@ -391,6 +512,29 @@
+     }
+ 
+     scon->gui_keysym = false;
++#ifdef _WIN32
++    if (!qemu_console_is_graphic(scon->dcl.con) &&
++        (ev->key.keysym.mod & KMOD_CTRL)) {
++        switch (ev->key.keysym.scancode) {
++        case SDL_SCANCODE_EQUALS:
++        case SDL_SCANCODE_KP_PLUS:
++            kapsel_zoom_font(scon, 2);
++            scon->gui_keysym = true;
++            return;
++        case SDL_SCANCODE_MINUS:
++        case SDL_SCANCODE_KP_MINUS:
++            kapsel_zoom_font(scon, -2);
++            scon->gui_keysym = true;
++            return;
++        case SDL_SCANCODE_0:
++            kapsel_zoom_font(scon, 0);
++            scon->gui_keysym = true;
++            return;
++        default:
++            break;
++        }
++    }
++#endif
+ 
+     if (!scon->ignore_hotkeys && gui_key_modifier_pressed && !ev->key.repeat) {
+         switch (ev->key.keysym.scancode) {
+@@ -600,7 +744,14 @@
+     }
+ 
+     switch (ev->window.event) {
++    case SDL_WINDOWEVENT_SIZE_CHANGED:
+     case SDL_WINDOWEVENT_RESIZED:
++#ifdef _WIN32
++        if (!qemu_console_is_graphic(scon->dcl.con)) {
++            scon->viewport_pending = true;
++            break;
++        }
++#endif
+         {
+             QemuUIInfo info = {
+                 .width = ev->window.data1,
+@@ -640,13 +791,14 @@
          qemu_console_listener_set_refresh(&scon->dcl, 500);
          break;
      case SDL_WINDOWEVENT_CLOSE:
@@ -19,7 +236,7 @@
              }
          } else {
              SDL_HideWindow(scon->real_window);
-@@ -690,9 +691,10 @@
+@@ -691,9 +843,10 @@
              if (scon->opts->has_window_close && !scon->opts->window_close) {
                  allow_close = false;
              }
@@ -33,7 +250,22 @@
              }
              break;
          case SDL_MOUSEMOTION:
-@@ -999,8 +1001,15 @@
+@@ -716,6 +869,14 @@
+             break;
+         }
+     }
++
++#ifdef _WIN32
++    if (scon->viewport_pending) {
++        scon->viewport_pending = false;
++        kapsel_fit_terminal(scon);
++        sdl2_redraw(scon);
++    }
++#endif
+ 
+     if (idle) {
+         if (scon->idle_counter < SDL2_MAX_IDLE_COUNT) {
+@@ -1000,8 +1161,15 @@
      }
  #endif
      g_free(dir);
@@ -47,5 +279,5 @@
          SDL_SetWindowIcon(sdl2_console[0].real_window, icon);
 +        SDL_FreeSurface(icon);
      }
-
+ 
      mouse_mode_notifier.notify = sdl_mouse_mode_change;

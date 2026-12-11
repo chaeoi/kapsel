@@ -6,7 +6,6 @@
 #include <bcrypt.h>
 #include <algorithm>
 #include <cwchar>
-#include <charconv>
 #include <filesystem>
 #include <utility>
 #include <vector>
@@ -238,7 +237,7 @@ bool VmSession::active() const
     return thread_ && WaitForSingleObject(thread_, 0) == WAIT_TIMEOUT;
 }
 
-bool VmSession::start(VmOptions options, bool recover, const std::wstring& console)
+bool VmSession::start(VmOptions options, bool recover)
 {
     if (active()) return false;
     if (thread_) CloseHandle(thread_);
@@ -250,7 +249,6 @@ bool VmSession::start(VmOptions options, bool recover, const std::wstring& conso
     ResetEvent(abort_);
     options_ = std::move(options);
     recover_ = recover;
-    console_ = console;
     thread_ = CreateThread(nullptr, 0, worker_entry, this, 0, nullptr);
     return thread_ != nullptr;
 }
@@ -331,7 +329,7 @@ DWORD VmSession::worker()
         return 0;
     }
     const bool install = recover_ || boot.disk.empty();
-    const bool terminal = !install && boot.terminal && !console_.empty();
+    const bool terminal = !install && boot.terminal;
     bool disk_problem = false;
     diagnostics.write(LogLevel::Info, "Starting " + utf8(boot.name));
     diagnostics.write(LogLevel::Debug, "vCPUs=" + std::to_string(options_.cpus) +
@@ -390,12 +388,12 @@ DWORD VmSession::worker()
             L"-device", L"virtio-blk-pci,drive=system-disk",
             L"-chardev", L"file,id=firmware,path=data/logs/firmware.log",
             L"-device", L"isa-debugcon,iobase=0x402,chardev=firmware",
-            L"-display", terminal ? L"none" : L"sdl", L"-vga", terminal ? L"none" : L"std"};
+            L"-display", L"sdl", L"-vga", terminal ? L"none" : L"std"};
         if (options_.whpx)
             args.insert(args.end(), {L"-accel", L"whpx"});
         args.insert(args.end(), {L"-accel", L"tcg"});
         if (terminal)
-            args.insert(args.end(), {L"-chardev", L"pipe,id=kapsel-shell,path=" + console_,
+            args.insert(args.end(), {L"-chardev", L"vc,id=kapsel-shell",
                 L"-device", L"virtio-serial-pci,id=consolebus",
                 L"-device", L"virtconsole,bus=consolebus.0,chardev=kapsel-shell"});
         if (install)
@@ -434,8 +432,8 @@ DWORD VmSession::worker()
                                   ERROR_CANCELLED : ERROR_CONNECTION_ABORTED);
         }
 
-        const HWND display = terminal ? nullptr : wait_for_session_window(process, abort_);
-        if (!terminal && !display) {
+        const HWND display = wait_for_session_window(process, abort_);
+        if (!display) {
             error = L"QEMU 未打开会话窗口。详细原因见 data/logs/qemu.log。";
             return finish_process(ERROR_TIMEOUT);
         }
@@ -473,8 +471,7 @@ DWORD VmSession::worker()
                     } else if (line.find("\"SHUTDOWN\"") != std::string_view::npos) {
                         diagnostics.write(LogLevel::Info, "Guest shutdown event received");
                     }
-                } else if (stopping && line.find("\"error\"") != std::string_view::npos &&
-                           line.find("\"id\": 2") != std::string_view::npos) {
+                } else if (line.find("\"error\"") != std::string_view::npos) {
                     diagnostics.write(LogLevel::Warning, "QEMU rejected the shutdown request");
                     stop_deadline = GetTickCount64();
                 }
@@ -484,39 +481,7 @@ DWORD VmSession::worker()
         };
 
         const HANDLE waits[] = {process, abort_, command_, read_event};
-        const HANDLE control = GetStdHandle(STD_INPUT_HANDLE);
-        std::string control_buffer;
-        bool control_open = terminal;
         while (true) {
-            if (control_open) {
-                DWORD available = 0;
-                if (!PeekNamedPipe(control, nullptr, 0, nullptr, &available, nullptr)) {
-                    control_open = false;
-                    SetEvent(command_);
-                } else if (available) {
-                    char buffer[128];
-                    DWORD count = 0;
-                    if (ReadFile(control, buffer, std::min<DWORD>(available, sizeof(buffer)), &count, nullptr)) {
-                        control_buffer.append(buffer, count);
-                        size_t end;
-                        uint32_t size = 0;
-                        while ((end = control_buffer.find('\n')) != std::string::npos) {
-                            if (control_buffer.compare(0, end, "shutdown") == 0) {
-                                SetEvent(command_);
-                            } else {
-                                uint32_t value = 0;
-                                const auto* limit = control_buffer.data() + end;
-                                const auto parsed = std::from_chars(control_buffer.data(), limit, value);
-                                if (parsed.ec == std::errc{} && parsed.ptr == limit &&
-                                    (value >> 16) && (value & 0xffff)) size = value;
-                            }
-                            control_buffer.erase(0, end + 1);
-                        }
-                        if (control_buffer.size() > 32) control_buffer.clear();
-                        if (size && management_open) resize_console(qmp, abort_, size);
-                    }
-                }
-            }
             if (watch_boot) {
                 switch (firmware.read(firmware_log)) {
                 case BootResult::Disk:
@@ -571,7 +536,6 @@ DWORD VmSession::worker()
             DWORD timeout = !stop_deadline ? INFINITE :
                 static_cast<DWORD>(stop_deadline > now ? stop_deadline - now : 0);
             if (watch_boot) timeout = std::min<DWORD>(timeout, install ? 500 : 80);
-            if (control_open) timeout = std::min<DWORD>(timeout, 100);
             const DWORD event = WaitForMultipleObjects(reading ? 4 : 3, waits, FALSE, timeout);
             if (event == WAIT_OBJECT_0 + 3) {
                 DWORD count = 0;

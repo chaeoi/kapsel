@@ -30,6 +30,7 @@ add_subdirectory("${libyaml_SOURCE_DIR}" "${libyaml_BINARY_DIR}" EXCLUDE_FROM_AL
 add_executable(Kapsel WIN32
     src/launcher/main.cpp
     src/launcher/launcher_window.cpp
+    src/windows/title_bar.c
     src/launcher/window_style.cpp
     src/launcher/settings.cpp
     src/diagnostics/session_log.cpp
@@ -41,7 +42,7 @@ target_compile_features(Kapsel PRIVATE cxx_std_17)
 target_compile_definitions(Kapsel PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX
     _WIN32_WINNT=0x0A00)
 target_include_directories(Kapsel PRIVATE src ${CMAKE_CURRENT_BINARY_DIR}/generated)
-target_link_libraries(Kapsel PRIVATE dwmapi gdi32 shell32 advapi32 bcrypt yaml)
+target_link_libraries(Kapsel PRIVATE dwmapi comctl32 gdi32 shell32 advapi32 bcrypt yaml)
 if(MINGW)
     target_compile_options(Kapsel PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wpedantic>)
     target_link_options(Kapsel PRIVATE -municode -static -static-libgcc -static-libstdc++)
@@ -50,3 +51,4 @@ endif()
 install(TARGETS Kapsel RUNTIME DESTINATION .)
 install(FILES packaging/kapsel.yml DESTINATION .)
 install(FILES "${libyaml_SOURCE_DIR}/License" DESTINATION runtime/licenses RENAME libyaml-LICENSE)
+install(FILES third_party/tabby/LICENSE DESTINATION runtime/licenses RENAME tabby-LICENSE)
