@@ -8,10 +8,6 @@
     "sha256": "435715dd1ca4c55873cf3c38d644615196bc2d238e3366f8ff81cc0811260eb2"
   },
   {
-    "file": "mingw-w64-x86_64-SDL2-2.32.10-1-any.pkg.tar.zst",
-    "sha256": "5991afbcfeb2f8b838ab80b2270d713a727199ca392715677a7c1931a0d9ecef"
-  },
-  {
     "file": "mingw-w64-x86_64-gettext-runtime-1.0-1-any.pkg.tar.zst",
     "sha256": "be68d7f260633284b910c588c6d82ee304a81c8817a686d2cd9df83f872c27af"
   },

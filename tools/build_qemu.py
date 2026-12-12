@@ -13,8 +13,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 RECIPES = ROOT / "third_party" / "qemu"
 TARGET = "x86_64-w64-mingw32"
-WINDOWS = ROOT / "src" / "windows"
-TABBY_LICENSE = ROOT / "third_party" / "tabby" / "LICENSE"
 MSYS2 = "https://repo.msys2.org/mingw/mingw64"
 
 
@@ -70,9 +68,6 @@ def build(work, output, jobs, source_output):
         if check.returncode:
             run("patch", "-p1", "--input", patch, cwd=qemu_dir)
 
-    for name in ("title_bar.c", "title_bar.h"):
-        shutil.copy2(WINDOWS / name, qemu_dir / "ui" / name)
-
     slirp = json.loads((RECIPES / "slirp.json").read_text())
     slirp_archive = fetch(cache, slirp)
     slirp_dir = qemu_dir / "subprojects" / "slirp"
@@ -102,11 +97,12 @@ def build(work, output, jobs, source_output):
     run(qemu_dir / "configure", f"--cross-prefix={TARGET}-",
         "--target-list=x86_64-softmmu", "--without-default-features",
         "--without-default-devices", "--with-devices-x86_64=kapsel", "--enable-tools",
-        "--enable-tcg", "--enable-whpx", "--enable-sdl", "--enable-pixman", "--enable-slirp",
+        "--enable-tcg", "--enable-whpx", "--enable-vnc", "--disable-vnc-jpeg", "--disable-vnc-sasl",
+        "--enable-pixman", "--enable-slirp",
         "--disable-fdt",
         "--disable-docs", "--disable-werror", "--disable-debug-info",
         f"--extra-cflags=-I{sysroot}/include",
-        f"--extra-ldflags=-L{sysroot}/lib -lgdi32 -lcomctl32 -ldwmapi", cwd=build_dir, env=env)
+        f"--extra-ldflags=-L{sysroot}/lib", cwd=build_dir, env=env)
     run("ninja", "-j", str(jobs), "qemu-system-x86_64.exe", "qemu-img.exe", cwd=build_dir, env=env)
 
     output.mkdir(parents=True, exist_ok=True)
@@ -114,6 +110,9 @@ def build(work, output, jobs, source_output):
     firmware.mkdir(exist_ok=True)
     for name in ("bios-256k.bin", "kvmvapic.bin", "vgabios-stdvga.bin"):
         shutil.copy2(qemu_dir / "pc-bios" / name, firmware)
+    keymaps = firmware / "keymaps"
+    keymaps.mkdir(exist_ok=True)
+    shutil.copy2(qemu_dir / "pc-bios" / "keymaps" / "en-us", keymaps / "en-us")
     for name in ("COPYING", "COPYING.LIB"):
         shutil.copy2(qemu_dir / name, output)
     toolchain_target = toolchain_bin.parent / TARGET
@@ -143,8 +142,6 @@ def build(work, output, jobs, source_output):
             for item in (archive, slirp_archive):
                 bundle.add(item, arcname=f"downloads/{item.name}")
             bundle.add(RECIPES, arcname="third_party/qemu")
-            bundle.add(WINDOWS, arcname="src/windows")
-            bundle.add(TABBY_LICENSE, arcname="third_party/tabby/LICENSE")
             bundle.add(Path(__file__), arcname="tools/build_qemu.py")
     licenses = sysroot / "share" / "licenses"
     shutil.copytree(licenses, output / "licenses", dirs_exist_ok=True)

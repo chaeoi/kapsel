@@ -51,7 +51,6 @@ bool qmp_command(HANDLE pipe, HANDLE cancel, const char* request, DWORD length)
 
     const auto deadline = GetTickCount64() + 5000;
     std::string received;
-    bool accepted = false;
     while (GetTickCount64() < deadline && received.size() < 16 * 1024) {
         char packet[1024];
         DWORD count = 0;
@@ -74,7 +73,7 @@ bool qmp_command(HANDLE pipe, HANDLE cancel, const char* request, DWORD length)
         while ((end = received.find('\n')) != std::string::npos) {
             const std::string_view line(received.data(), end);
             if (line.find("\"id\"") != std::string_view::npos) {
-                accepted = line.find("\"return\"") != std::string_view::npos;
+                const bool accepted = line.find("\"return\"") != std::string_view::npos;
                 CloseHandle(io.hEvent);
                 return accepted;
             }
@@ -95,5 +94,23 @@ bool initialize_qmp(HANDLE pipe, HANDLE cancel)
 bool request_powerdown(HANDLE pipe, HANDLE cancel)
 {
     const char request[] = "{\"execute\":\"system_powerdown\",\"id\":2}\r\n";
+    return write_vm_pipe(pipe, cancel, request, sizeof(request) - 1);
+}
+
+bool resize_console(HANDLE pipe, HANDLE cancel, uint32_t size)
+{
+    const auto request = "{\"execute\":\"qom-set\",\"arguments\":{\"path\":\"/chardevs/kapsel-shell\","
+        "\"property\":\"console-size\",\"value\":" + std::to_string(size) + "},\"id\":3}\r\n";
+    return write_vm_pipe(pipe, cancel, request.data(), static_cast<DWORD>(request.size()));
+}
+
+bool send_ctrl_alt_del(HANDLE pipe, HANDLE cancel)
+{
+    const char request[] =
+        "{\"execute\":\"send-key\",\"arguments\":{\"keys\":["
+        "{\"type\":\"qcode\",\"data\":\"ctrl\"},"
+        "{\"type\":\"qcode\",\"data\":\"alt\"},"
+        "{\"type\":\"qcode\",\"data\":\"delete\"}"
+        "]},\"id\":4}\r\n";
     return write_vm_pipe(pipe, cancel, request, sizeof(request) - 1);
 }

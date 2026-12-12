@@ -40,19 +40,18 @@ public static class KapselWindow {
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr wp, IntPtr lp);
 
-    public static bool HasIntegratedTitleBar(IntPtr window) {
+    public static bool HasIntegratedChrome(IntPtr window) {
         if (!GetClientRect(window, out Rect client)) return false;
         int dpi = (int)GetDpiForWindow(window);
-        var clientOrigin = new Point();
-        if (dpi == 0 || !ClientToScreen(window, ref clientOrigin)) return false;
-        int width = (46 * dpi + 48) / 96;
-        int y = clientOrigin.Y - 18 * dpi / 96;
-        int right = clientOrigin.X + client.Right;
-        return Hit(window, clientOrigin.X + width / 2, y) == 100 &&
-            Hit(window, clientOrigin.X + width * 3 / 2, y) == 101 &&
-            Hit(window, clientOrigin.X + client.Right / 2, y) == 2 &&
-            Hit(window, right - width * 7 / 2, y) == 102 &&
-            Hit(window, right - width / 2, y) == 20;
+        var origin = new Point();
+        if (dpi == 0 || !ClientToScreen(window, ref origin)) return false;
+        int y = origin.Y + 19 * dpi / 96;
+        int homeX = origin.X + 22 * dpi / 96;
+        int dragX = origin.X + (client.Right * 55 / 100);
+        int closeX = origin.X + client.Right - 23 * dpi / 96;
+        return Hit(window, homeX, y) == 1 &&
+            Hit(window, dragX, y) == 2 &&
+            Hit(window, closeX, y) == 1;
     }
 
     private static long Hit(IntPtr window, int x, int y) {
@@ -71,20 +70,20 @@ public static class KapselWindow {
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern int GetClassName(IntPtr window, StringBuilder className, int capacity);
 
-    public static IntPtr FindLauncher(uint processId) {
-        var launcher = IntPtr.Zero;
+    public static IntPtr FindMainWindow(uint processId) {
+        var found = IntPtr.Zero;
         var className = new StringBuilder(128);
         EnumWindows((window, context) => {
             GetWindowThreadProcessId(window, out uint owner);
             if (owner != processId)
                 return true;
             if (GetClassName(window, className, className.Capacity) == 0 ||
-                !className.ToString().StartsWith("Kapsel.Launcher.", StringComparison.Ordinal))
+                !className.ToString().StartsWith("Kapsel.Window.", StringComparison.Ordinal))
                 return true;
-            launcher = window;
+            found = window;
             return false;
         }, IntPtr.Zero);
-        return launcher;
+        return found;
     }
 }
 '@
@@ -108,41 +107,37 @@ $log = Join-Path $Root 'data/logs/kapsel.log'
 $qemuLog = Join-Path $Root 'data/logs/qemu.log'
 $vm = $null
 try {
+    $mainWindow = Wait-For {
+        $window = [KapselWindow]::FindMainWindow($app.Id)
+        if ($window -ne [IntPtr]::Zero -and [KapselWindow]::IsWindowVisible($window)) { $window }
+    } "Unified Kapsel window did not appear for process $($app.Id)."
+
     $vm = Wait-For {
         Get-Process 'qemu-system-x86_64' -ErrorAction SilentlyContinue |
-            Where-Object { $_.Path -eq $qemu -and $_.MainWindowHandle -ne [IntPtr]::Zero } |
+            Where-Object { $_.Path -eq $qemu } |
             Select-Object -First 1
-    } 'Double-click did not open the QEMU window.'
+    } 'Kapsel did not launch the headless QEMU backend.'
+
     $null = Wait-For {
         (Test-Path $log) -and ((Get-Content -Raw $log) -match '\[INFO\] QEMU ready')
     } 'The VM did not complete startup.'
+
     if (-not (Test-Path (Join-Path $Root 'data/system.qcow2'))) { throw 'VM disk is missing.' }
     if ((Get-Content -Raw $log) -notmatch 'Boot from disk:') { throw 'Disk did not take priority over ISO.' }
-
-    $launcher = Wait-For {
-        $window = [KapselWindow]::FindLauncher($app.Id)
-        if ($window -ne [IntPtr]::Zero) { $window }
-    } "Session controller was not found for Kapsel process $($app.Id)."
-    $null = Wait-For { -not [KapselWindow]::IsWindowVisible($launcher) } 'Launcher did not hide after startup.'
-    if (-not [KapselWindow]::HasIntegratedTitleBar($vm.MainWindowHandle)) {
-        throw 'Session controls were not found in the QEMU window frame.'
+    if ($vm.MainWindowHandle -ne [IntPtr]::Zero) {
+        throw 'QEMU opened a separate window instead of running headless inside Kapsel.'
     }
+    if (-not [KapselWindow]::HasIntegratedChrome($mainWindow)) {
+        throw 'Integrated title bar chrome was not detected on the Kapsel window.'
+    }
+
     $duplicate = Start-Process -FilePath $program -WorkingDirectory $Root -PassThru
     if (-not $duplicate.WaitForExit(5000)) { throw 'Opening the app again started a second session.' }
-    if ([KapselWindow]::IsWindowVisible($launcher)) { throw 'Opening the app again raised the launcher.' }
-
-    if (-not [KapselWindow]::PostMessage($launcher, 0x8002, [IntPtr]::Zero, [IntPtr]::Zero)) {
-        throw 'Could not open the session controls.'
+    if (-not [KapselWindow]::IsWindowVisible($mainWindow)) {
+        throw 'Main window was not visible after activating the existing session.'
     }
-    $null = Wait-For { [KapselWindow]::IsWindowVisible($launcher) } 'Session controls did not open.'
 
-    if (-not [KapselWindow]::PostMessage($launcher, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)) {
-        throw 'Could not close the launcher.'
-    }
-    $null = Wait-For { -not [KapselWindow]::IsWindowVisible($launcher) } 'Launcher stayed visible.'
-    $vm.Refresh()
-    if ($vm.HasExited) { throw 'Closing the launcher stopped QEMU.' }
-    Write-Host 'Verified YAML disk priority, direct QEMU startup, and controls integrated into the QEMU title bar.'
+    Write-Host 'Verified unified Kapsel window, headless QEMU backend, YAML disk priority, and single-instance activation.'
 } finally {
     foreach ($path in @($log, $qemuLog)) {
         if (Test-Path $path) { Get-Content $path }

@@ -23,7 +23,8 @@ def sha256(path):
 def package(version, runtime, image, output):
     for path in (runtime / "qemu-system-x86_64.exe", runtime / "qemu-img.exe",
                  runtime / "firmware" / "bios-256k.bin",
-                 runtime / "firmware" / "vgabios-stdvga.bin", image):
+                 runtime / "firmware" / "vgabios-stdvga.bin",
+                 runtime / "firmware" / "keymaps" / "en-us", image):
         if not path.is_file():
             raise SystemExit(f"Missing build input: {path}")
 
@@ -39,8 +40,7 @@ def package(version, runtime, image, output):
         subprocess.run(["cmake", "--install", build, "--prefix", stage, "--strip"], check=True)
 
         shutil.copytree(runtime, stage / "runtime", dirs_exist_ok=True)
-        for filename in ("qemu-system-x86_64.exe.manifest", "kapsel.bmp"):
-            shutil.copy2(WINDOWS / filename, stage / "runtime")
+        shutil.copy2(WINDOWS / "qemu-system-x86_64.exe.manifest", stage / "runtime")
         (stage / "images").mkdir()
         shutil.copy2(image, stage / "images" / "debian.qcow2")
         sources = image.with_suffix(".packages")

@@ -6,13 +6,13 @@
 #include <charconv>
 #include <filesystem>
 #include <fstream>
-#include <iterator>
 #include <string_view>
 #include <unordered_set>
 
 namespace {
-std::wstring utf16(std::string_view value)
+std::wstring decode_utf8(std::string_view value)
 {
+    if (value.empty()) return {};
     const int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(),
                                          static_cast<int>(value.size()), nullptr, 0);
     if (!size) return {};
@@ -29,7 +29,7 @@ std::string_view scalar(const yaml_node_t& node)
 
 std::wstring media_path(const std::wstring& directory, std::string_view value)
 {
-    const std::filesystem::path path(utf16(value));
+    const std::filesystem::path path(decode_utf8(value));
     if (path.empty() || (!path.is_absolute() && (path.has_root_name() || path.has_root_directory())))
         return {};
     auto result = (std::filesystem::path(directory) / path).lexically_normal();
@@ -53,7 +53,7 @@ std::wstring parse_fields(yaml_document_t& document, const std::wstring& directo
             return line + L"字段重复或含无效字符。";
         if (field == "name" && !text.empty() && text.size() <= 160 &&
             text.find_first_of("\r\n") == std::string_view::npos) {
-            config.name = utf16(text);
+            config.name = decode_utf8(text);
         } else if (field == "display" && (text == "terminal" || text == "screen")) {
             config.terminal = text == "terminal";
         } else if (field == "disk_gib") {
@@ -88,25 +88,52 @@ std::string quote_yaml(const std::wstring& value)
     }
     return quoted + '"';
 }
-
-std::wstring portable_path(const std::wstring& directory, const std::wstring& file)
-{
-    const std::filesystem::path path(file);
-    const auto relative = path.lexically_relative(directory);
-    if (relative.empty() || *relative.begin() == L"..") return file;
-    return relative.generic_wstring();
-}
 }
 
 std::string utf8(const std::wstring& value)
 {
+    if (value.empty()) return {};
     const int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(),
-                                          static_cast<int>(value.size()), nullptr, 0, nullptr, nullptr);
+                                         static_cast<int>(value.size()), nullptr, 0, nullptr, nullptr);
     if (!size) return {};
     std::string result(size, '\0');
     WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(),
                         static_cast<int>(value.size()), result.data(), size, nullptr, nullptr);
     return result;
+}
+
+std::wstring utf16(const std::string& value)
+{
+    if (value.empty()) return {};
+    const int size = MultiByteToWideChar(CP_UTF8, 0, value.data(),
+                                         static_cast<int>(value.size()), nullptr, 0);
+    if (!size) return {};
+    std::wstring result(size, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, value.data(),
+                        static_cast<int>(value.size()), result.data(), size);
+    return result;
+}
+
+std::wstring portable_display_path(const std::wstring& directory, const std::wstring& file)
+{
+    if (file.empty()) return {};
+    const std::filesystem::path path(file);
+    const auto relative = path.lexically_relative(directory);
+    if (relative.empty() || *relative.begin() == L"..") return file;
+    return relative.generic_wstring();
+}
+
+std::wstring next_install_disk_path(const std::wstring& data_folder)
+{
+    const auto candidate = data_folder + L"\\system.qcow2";
+    if (GetFileAttributesW(candidate.c_str()) == INVALID_FILE_ATTRIBUTES)
+        return candidate;
+    for (unsigned index = 2; index < 1000; ++index) {
+        const auto numbered = data_folder + L"\\system-" + std::to_wstring(index) + L".qcow2";
+        if (GetFileAttributesW(numbered.c_str()) == INVALID_FILE_ATTRIBUTES)
+            return numbered;
+    }
+    return data_folder + L"\\system-new.qcow2";
 }
 
 bool read_boot_config(const std::wstring& directory, BootConfig& config, std::wstring& error)
@@ -154,8 +181,8 @@ bool save_installed_disk(const std::wstring& directory, const BootConfig& config
     const auto destination = std::filesystem::path(directory) / L"kapsel.yml";
     const auto temporary = destination.parent_path() / temporary_name;
     const auto content = "name: " + quote_yaml(config.name) +
-        "\ndisk: " + quote_yaml(portable_path(directory, config.disk)) +
-        "\niso: " + quote_yaml(portable_path(directory, config.iso)) +
+        "\ndisk: " + quote_yaml(portable_display_path(directory, config.disk)) +
+        "\niso: " + quote_yaml(portable_display_path(directory, config.iso)) +
         "\ndisplay: screen\ndisk_gib: " + std::to_string(config.disk_gib) + "\n";
 
     std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
