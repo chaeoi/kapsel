@@ -10,6 +10,7 @@
 namespace {
 constexpr size_t history_limit = 5000;
 constexpr UINT_PTR blink_timer_id = 1;
+constexpr UINT_PTR hud_timer_id = 2;
 constexpr COLORREF term_bg = theme::canvas_bg;
 constexpr COLORREF term_fg = theme::text_primary;
 constexpr COLORREF sel_bg  = RGB(46, 76, 112);
@@ -122,7 +123,10 @@ TerminalView::TerminalView(HWND parent, unsigned dpi, unsigned font_size, Callba
 TerminalView::~TerminalView()
 {
     close_context_menu();
-    if (window_) KillTimer(window_, blink_timer_id);
+    if (window_) {
+        KillTimer(window_, blink_timer_id);
+        KillTimer(window_, hud_timer_id);
+    }
     if (terminal_) vterm_free(terminal_);
     if (font_regular_) DeleteObject(font_regular_);
     if (font_bold_) DeleteObject(font_bold_);
@@ -179,6 +183,10 @@ void TerminalView::set_font_size(unsigned points)
     font_size_ = clamped;
     rebuild_fonts();
     update_grid_size();
+    if (received_data_) {
+        show_hud_ = true;
+        SetTimer(window_, hud_timer_id, 1200, nullptr);
+    }
     if (callbacks_.on_font_size) callbacks_.on_font_size(font_size_);
     InvalidateRect(window_, nullptr, FALSE);
 }
@@ -280,6 +288,11 @@ void TerminalView::update_grid_size()
         vterm_screen_flush_damage(screen_);
     }
     scroll_ = std::clamp(scroll_, 0, static_cast<int>(history_.size()));
+    if (initialized_grid_ && received_data_) {
+        show_hud_ = true;
+        SetTimer(window_, hud_timer_id, 1200, nullptr);
+    }
+    initialized_grid_ = true;
     if (callbacks_.on_resize)
         callbacks_.on_resize(static_cast<uint16_t>(cols_), static_cast<uint16_t>(rows_));
     InvalidateRect(window_, nullptr, FALSE);
@@ -724,6 +737,20 @@ void TerminalView::paint()
                 paint_row(dc, r, ps.rcPaint.left, ps.rcPaint.right);
             SelectObject(dc, prev_font);
             paint_scrollbar(dc, client);
+
+            if (show_hud_) {
+                const auto s = [&](int v) { return theme::scale(dpi_, v); };
+                const std::wstring hud = std::to_wstring(cols_) + L" × " +
+                    std::to_wstring(rows_) + L"  ·  " + std::to_wstring(font_size_) + L" pt";
+                const int hw = s(126);
+                const int hh = s(26);
+                const int pad = s(14);
+                RECT hrc{client.right - pad - hw, client.bottom - pad - hh,
+                         client.right - pad, client.bottom - pad};
+                theme::draw_round_rect(dc, hrc, theme::surface_bg, theme::border_strong, hh / 2);
+                theme::draw_text(dc, hud.c_str(), hrc, font_ui_, theme::text_secondary,
+                                 DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+            }
         }
     }
     EndPaint(window_, &ps);
@@ -767,6 +794,10 @@ bool TerminalView::key_down(WPARAM vk, LPARAM)
     if (ctrl && !alt && !shift && vk == VK_INSERT) { copy_selection(); return true; }
     if (shift && !ctrl && !alt && vk == VK_INSERT) { paste_clipboard(); return true; }
     if (ctrl && !alt) {
+        if (vk == VK_OEM_COMMA) {
+            if (callbacks_.on_open_settings) callbacks_.on_open_settings();
+            return true;
+        }
         if (vk == VK_OEM_PLUS || vk == VK_ADD) { set_font_size(font_size_ + 1); return true; }
         if (vk == VK_OEM_MINUS || vk == VK_SUBTRACT) { set_font_size(font_size_ - 1); return true; }
         if (vk == '0' || vk == VK_NUMPAD0) { set_font_size(11); return true; }
@@ -816,11 +847,12 @@ bool TerminalView::key_down(WPARAM vk, LPARAM)
 
 void TerminalView::close_context_menu()
 {
-    if (menu_window_ && IsWindow(menu_window_)) {
-        DestroyWindow(menu_window_);
-    }
+    HWND m = menu_window_;
     menu_window_ = nullptr;
     menu_hover_ = -1;
+    if (m && IsWindow(m)) {
+        DestroyWindow(m);
+    }
 }
 
 void TerminalView::execute_menu_item(int index)
@@ -861,7 +893,12 @@ void TerminalView::show_context_menu(POINT pt)
     menu_hover_ = -1;
     menu_window_ = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"Kapsel.DarkMenu", L"",
         WS_POPUP | WS_VISIBLE, pt.x, pt.y, w, h, window_, nullptr, GetModuleHandleW(nullptr), this);
-    if (menu_window_) SetFocus(menu_window_);
+    if (menu_window_) {
+        const int r = theme::scale(dpi_, 9);
+        HRGN rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, r * 2, r * 2);
+        if (rgn) SetWindowRgn(menu_window_, rgn, TRUE);
+        SetFocus(menu_window_);
+    }
 }
 
 LRESULT CALLBACK TerminalView::menu_proc(HWND window, UINT message, WPARAM wp, LPARAM lp)
@@ -966,8 +1003,9 @@ LRESULT CALLBACK TerminalView::menu_proc(HWND window, UINT message, WPARAM wp, L
         return 0;
     case WM_KILLFOCUS:
     case WM_ACTIVATE:
-        if (message == WM_KILLFOCUS || LOWORD(wp) == WA_INACTIVE) {
+        if ((message == WM_KILLFOCUS || LOWORD(wp) == WA_INACTIVE) && self->menu_window_ == window) {
             self->menu_window_ = nullptr;
+            self->menu_hover_ = -1;
             DestroyWindow(window);
         }
         return 0;
@@ -1014,6 +1052,12 @@ LRESULT TerminalView::handle(UINT message, WPARAM wp, LPARAM lp)
             invalidate_cell(cursor_);
             return 0;
         }
+        if (wp == hud_timer_id) {
+            KillTimer(window_, hud_timer_id);
+            show_hud_ = false;
+            InvalidateRect(window_, nullptr, FALSE);
+            return 0;
+        }
         break;
     case WM_IME_STARTCOMPOSITION:
         update_ime_position();
@@ -1031,6 +1075,14 @@ LRESULT TerminalView::handle(UINT message, WPARAM wp, LPARAM lp)
             SetCapture(window_);
             return 0;
         }
+        const DWORD now = GetTickCount();
+        if (last_dblclk_tick_ && (now - last_dblclk_tick_) <= GetDoubleClickTime() &&
+            std::abs(x - last_dblclk_pt_.x) <= theme::scale(dpi_, 6) &&
+            std::abs(y - last_dblclk_pt_.y) <= theme::scale(dpi_, 6)) {
+            last_dblclk_tick_ = 0;
+            select_line_at(hit_test(x, y).line);
+            return 0;
+        }
         sel_anchor_ = hit_test(x, y);
         sel_end_ = sel_anchor_;
         selecting_ = true;
@@ -1041,8 +1093,11 @@ LRESULT TerminalView::handle(UINT message, WPARAM wp, LPARAM lp)
     }
     case WM_LBUTTONDBLCLK: {
         SetFocus(window_);
-        const Pos pos = hit_test(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
-        select_word_at(pos);
+        const int x = GET_X_LPARAM(lp);
+        const int y = GET_Y_LPARAM(lp);
+        last_dblclk_tick_ = GetTickCount();
+        last_dblclk_pt_ = {x, y};
+        select_word_at(hit_test(x, y));
         return 0;
     }
     case WM_MOUSEMOVE: {

@@ -31,6 +31,7 @@ public:
 
     bool start(VmOptions options, uint16_t cols, uint16_t rows, bool recover = false);
     void shutdown(bool force);
+    void reset_vm();
     void send_console_input(const char* bytes, size_t length);
     void resize_console(uint16_t cols, uint16_t rows);
     void send_screen_key(bool down, uint32_t keysym, uint32_t xt_keycode);
@@ -74,6 +75,7 @@ private:
     std::atomic<bool> terminal_{true};
     std::atomic<uint32_t> console_size_{(80u << 16) | 24u};
     std::atomic<bool> cad_pending_{false};
+    std::atomic<bool> reset_pending_{false};
 
     VmOptions options_;
     bool recover_ = false;

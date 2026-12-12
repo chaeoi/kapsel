@@ -1,4 +1,5 @@
 #include "app_window.h"
+#include "theme.h"
 
 #include <cstdint>
 #include <cwctype>
@@ -38,13 +39,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd)
         return 0;
     }
 
-    AppWindow window(std::move(directory));
+    theme::init_graphics();
     int result = 1;
-    if (window.create(instance, window_class.c_str(), show_cmd)) {
-        result = window.run();
-    } else {
-        MessageBoxW(nullptr, L"无法创建 Kapsel 主窗口。", L"Kapsel", MB_OK | MB_ICONERROR);
+    {
+        AppWindow window(std::move(directory));
+        if (window.create(instance, window_class.c_str(), show_cmd)) {
+            result = window.run();
+        } else {
+            MessageBoxW(nullptr, L"无法创建 Kapsel 主窗口。", L"Kapsel", MB_OK | MB_ICONERROR);
+        }
     }
+    theme::shutdown_graphics();
     CloseHandle(instance_lock);
     return result;
 }

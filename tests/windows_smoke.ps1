@@ -46,11 +46,11 @@ public static class KapselWindow {
         var origin = new Point();
         if (dpi == 0 || !ClientToScreen(window, ref origin)) return false;
         int y = origin.Y + 19 * dpi / 96;
-        int homeX = origin.X + 22 * dpi / 96;
-        int dragX = origin.X + (client.Right * 55 / 100);
+        int dragX = origin.X + (client.Right * 45 / 100);
+        int settingsX = origin.X + client.Right - 165 * dpi / 96;
         int closeX = origin.X + client.Right - 23 * dpi / 96;
-        return Hit(window, homeX, y) == 1 &&
-            Hit(window, dragX, y) == 2 &&
+        return Hit(window, dragX, y) == 2 &&
+            Hit(window, settingsX, y) == 1 &&
             Hit(window, closeX, y) == 1;
     }
 

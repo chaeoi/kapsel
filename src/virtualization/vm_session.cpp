@@ -338,6 +338,7 @@ bool VmSession::start(VmOptions options, uint16_t cols, uint16_t rows, bool reco
     ResetEvent(input_event_);
     ResetEvent(abort_);
     cad_pending_ = false;
+    reset_pending_ = false;
     screen_notified_ = false;
     console_size_ = (static_cast<uint32_t>(std::clamp<uint16_t>(cols, 20, 320)) << 16) |
                     std::clamp<uint16_t>(rows, 6, 120);
@@ -399,6 +400,12 @@ void VmSession::send_screen_pointer(uint8_t button_mask, uint16_t x, uint16_t y)
 void VmSession::send_ctrl_alt_del()
 {
     cad_pending_ = true;
+    if (resize_event_) SetEvent(resize_event_);
+}
+
+void VmSession::reset_vm()
+{
+    reset_pending_ = true;
     if (resize_event_) SetEvent(resize_event_);
 }
 
@@ -818,6 +825,10 @@ DWORD VmSession::worker()
                 }
                 if (management_open && cad_pending_.exchange(false)) {
                     ::send_ctrl_alt_del(qmp, abort_);
+                }
+                if (management_open && reset_pending_.exchange(false)) {
+                    diagnostics.write(LogLevel::Info, "Reset requested from Kapsel");
+                    ::request_reset(qmp, abort_);
                 }
                 continue;
             }

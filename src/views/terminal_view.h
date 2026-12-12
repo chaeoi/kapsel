@@ -15,6 +15,7 @@ public:
         std::function<void(uint16_t, uint16_t)> on_resize;
         std::function<void(unsigned)> on_font_size;
         std::function<void(const std::wstring&)> on_title;
+        std::function<void()> on_open_settings;
     };
 
     TerminalView(HWND parent, unsigned dpi, unsigned font_size, Callbacks callbacks);
@@ -114,8 +115,12 @@ private:
     bool has_sel_ = false;
     Pos sel_anchor_{};
     Pos sel_end_{};
+    DWORD last_dblclk_tick_ = 0;
+    POINT last_dblclk_pt_{};
 
     bool dragging_sb_ = false;
     int sb_drag_offset_ = 0;
     bool sb_hover_ = false;
+    bool show_hud_ = false;
+    bool initialized_grid_ = false;
 };

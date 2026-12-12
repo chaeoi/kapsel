@@ -1,11 +1,36 @@
 #include "theme.h"
 
+#include <objidl.h>
+#include <gdiplus.h>
 #include <algorithm>
 #include <cmath>
 
 namespace theme {
 
 namespace {
+ULONG_PTR gdiplus_token = 0;
+
+Gdiplus::Color gp_color(COLORREF c, BYTE alpha = 255)
+{
+    return Gdiplus::Color(alpha, GetRValue(c), GetGValue(c), GetBValue(c));
+}
+
+void add_round_rect_path(Gdiplus::GraphicsPath& path, float x, float y, float w, float h, float r)
+{
+    const float max_r = std::min(w, h) * 0.5f;
+    r = std::clamp(r, 0.0f, max_r);
+    if (r < 0.5f) {
+        path.AddRectangle(Gdiplus::RectF(x, y, w, h));
+        return;
+    }
+    const float d = r * 2.0f;
+    path.AddArc(x, y, d, d, 180.0f, 90.0f);
+    path.AddArc(x + w - d, y, d, d, 270.0f, 90.0f);
+    path.AddArc(x + w - d, y + h - d, d, d, 0.0f, 90.0f);
+    path.AddArc(x, y + h - d, d, d, 90.0f, 90.0f);
+    path.CloseFigure();
+}
+
 int CALLBACK font_enum_cb(const LOGFONTW*, const TEXTMETRICW*, DWORD, LPARAM found)
 {
     *reinterpret_cast<bool*>(found) = true;
@@ -24,6 +49,22 @@ bool font_installed(const wchar_t* face)
     ReleaseDC(nullptr, dc);
     return found;
 }
+}
+
+void init_graphics()
+{
+    if (!gdiplus_token) {
+        Gdiplus::GdiplusStartupInput input;
+        Gdiplus::GdiplusStartup(&gdiplus_token, &input, nullptr);
+    }
+}
+
+void shutdown_graphics()
+{
+    if (gdiplus_token) {
+        Gdiplus::GdiplusShutdown(gdiplus_token);
+        gdiplus_token = 0;
+    }
 }
 
 DoubleBuffer::DoubleBuffer(HDC target_dc, const RECT& rect)
@@ -114,26 +155,34 @@ void draw_vline(HDC dc, int x, int y0, int y1, COLORREF color)
     fill_rect(dc, line, color);
 }
 
-void draw_round_rect(HDC dc, const RECT& rect, COLORREF fill, COLORREF border, int radius)
+void draw_round_rect(HDC dc, const RECT& rect, COLORREF fill, COLORREF border, int radius, float border_w)
 {
-    HGDIOBJ old_brush = SelectObject(dc, GetStockObject(DC_BRUSH));
-    HGDIOBJ old_pen = SelectObject(dc, GetStockObject(DC_PEN));
-    SetDCBrushColor(dc, fill);
-    SetDCPenColor(dc, border);
-    RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius, radius);
-    SelectObject(dc, old_pen);
-    SelectObject(dc, old_brush);
+    const float w = static_cast<float>(rect.right - rect.left);
+    const float h = static_cast<float>(rect.bottom - rect.top);
+    if (w <= 0.0f || h <= 0.0f) return;
+
+    Gdiplus::Graphics g(dc);
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+
+    Gdiplus::GraphicsPath path;
+    add_round_rect_path(path, static_cast<float>(rect.left) + 0.5f, static_cast<float>(rect.top) + 0.5f,
+                        w - 1.0f, h - 1.0f, static_cast<float>(radius));
+    Gdiplus::SolidBrush brush(gp_color(fill));
+    g.FillPath(&brush, &path);
+    if (border != fill && border_w > 0.0f) {
+        Gdiplus::Pen pen(gp_color(border), border_w);
+        g.DrawPath(&pen, &path);
+    }
 }
 
-void draw_circle(HDC dc, int cx, int cy, int radius, COLORREF color)
+void draw_circle(HDC dc, float cx, float cy, float radius, COLORREF color)
 {
-    HGDIOBJ old_brush = SelectObject(dc, GetStockObject(DC_BRUSH));
-    HGDIOBJ old_pen = SelectObject(dc, GetStockObject(DC_PEN));
-    SetDCBrushColor(dc, color);
-    SetDCPenColor(dc, color);
-    Ellipse(dc, cx - radius, cy - radius, cx + radius, cy + radius);
-    SelectObject(dc, old_pen);
-    SelectObject(dc, old_brush);
+    Gdiplus::Graphics g(dc);
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+    Gdiplus::SolidBrush brush(gp_color(color));
+    g.FillEllipse(&brush, cx - radius, cy - radius, radius * 2.0f, radius * 2.0f);
 }
 
 void draw_text(HDC dc, const wchar_t* text, RECT rect, HFONT font, COLORREF color, UINT flags)
@@ -147,219 +196,253 @@ void draw_text(HDC dc, const wchar_t* text, RECT rect, HFONT font, COLORREF colo
 
 void draw_toggle(HDC dc, const RECT& rect, bool checked, bool hovered, unsigned dpi)
 {
-    const int h = rect.bottom - rect.top;
-    const COLORREF track = checked ? (hovered ? accent_hover : accent)
-                                   : (hovered ? active_bg : RGB(46, 50, 62));
-    const COLORREF border = checked ? track : border_strong;
-    draw_round_rect(dc, rect, track, border, h);
+    const float w = static_cast<float>(rect.right - rect.left);
+    const float h = static_cast<float>(rect.bottom - rect.top);
+    if (w <= 0.0f || h <= 0.0f) return;
 
-    const int pad = std::max(2, scale(dpi, 3));
-    const int knob = std::max(4, h - 2 * pad);
-    const int kx = checked ? (rect.right - pad - knob) : (rect.left + pad);
-    const int ky = rect.top + pad;
-    const COLORREF knob_color = checked ? accent_ink : text_primary;
-    draw_round_rect(dc, {kx, ky, kx + knob, ky + knob}, knob_color, knob_color, knob);
+    Gdiplus::Graphics g(dc);
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+
+    const COLORREF track = checked ? (hovered ? accent_hover : accent)
+                                   : (hovered ? active_bg : RGB(44, 48, 60));
+    const COLORREF bd = checked ? track : border_strong;
+
+    Gdiplus::GraphicsPath path;
+    add_round_rect_path(path, static_cast<float>(rect.left) + 0.5f, static_cast<float>(rect.top) + 0.5f,
+                        w - 1.0f, h - 1.0f, (h - 1.0f) * 0.5f);
+    Gdiplus::SolidBrush tb(gp_color(track));
+    g.FillPath(&tb, &path);
+    if (!checked) {
+        Gdiplus::Pen bp(gp_color(bd), 1.0f);
+        g.DrawPath(&bp, &path);
+    }
+
+    const float pad = std::max(2.5f, static_cast<float>(scale(dpi, 3)));
+    const float knob = std::max(6.0f, h - pad * 2.0f);
+    const float kx = checked ? (static_cast<float>(rect.right) - pad - knob)
+                             : (static_cast<float>(rect.left) + pad);
+    const float ky = static_cast<float>(rect.top) + pad;
+    Gdiplus::SolidBrush kb(gp_color(checked ? accent_ink : text_primary));
+    g.FillEllipse(&kb, kx, ky, knob, knob);
 }
 
 void draw_icon(HDC dc, Icon icon, const RECT& rect, COLORREF color, unsigned dpi)
 {
-    const int cx = (rect.left + rect.right) / 2;
-    const int cy = (rect.top + rect.bottom) / 2;
-    const int stroke = std::max(1, scale(dpi, 1));
-    const auto s = [dpi](int v) { return scale(dpi, v); };
+    const float cx = (rect.left + rect.right) * 0.5f;
+    const float cy = (rect.top + rect.bottom) * 0.5f;
+    const float sc = static_cast<float>(dpi ? dpi : 96) / 96.0f;
+    const auto s = [sc](float v) { return v * sc; };
 
-    HPEN pen = CreatePen(PS_SOLID, stroke, color);
-    HGDIOBJ old_pen = SelectObject(dc, pen);
-    HGDIOBJ old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    Gdiplus::Graphics g(dc);
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+
+    const float stroke = std::max(1.25f, s(1.35f));
+    Gdiplus::Pen pen(gp_color(color), stroke);
+    pen.SetStartCap(Gdiplus::LineCapRound);
+    pen.SetEndCap(Gdiplus::LineCapRound);
+    pen.SetLineJoin(Gdiplus::LineJoinRound);
+    Gdiplus::SolidBrush brush(gp_color(color));
 
     switch (icon) {
-    case Icon::Home: {
-        // Minimal 2x2 grid (overview/workspace icon)
-        const int sz = s(5);
-        const int gap = s(2);
-        const int x0 = cx - sz - gap / 2;
-        const int y0 = cy - sz - gap / 2;
-        const int x1 = x0 + sz + gap;
-        const int y1 = y0 + sz + gap;
-        const int r = s(2);
-        RoundRect(dc, x0, y0, x0 + sz, y0 + sz, r, r);
-        RoundRect(dc, x1, y0, x1 + sz, y0 + sz, r, r);
-        RoundRect(dc, x0, y1, x0 + sz, y1 + sz, r, r);
-        RoundRect(dc, x1, y1, x1 + sz, y1 + sz, r, r);
-        break;
-    }
-    case Icon::Terminal: {
-        const int w = s(13);
-        const int h = s(11);
-        RoundRect(dc, cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2, s(3), s(3));
-        const POINT chevron[] = {
-            {cx - s(3), cy - s(2)}, {cx - s(1), cy}, {cx - s(3), cy + s(2)}
-        };
-        Polyline(dc, chevron, 3);
-        MoveToEx(dc, cx + s(1), cy + s(2), nullptr);
-        LineTo(dc, cx + s(4), cy + s(2));
-        break;
-    }
-    case Icon::Screen: {
-        const int w = s(14);
-        const int h = s(10);
-        RoundRect(dc, cx - w / 2, cy - h / 2 - s(1), cx + w / 2, cy + h / 2 - s(1), s(2), s(2));
-        MoveToEx(dc, cx, cy + h / 2 - s(1), nullptr);
-        LineTo(dc, cx, cy + h / 2 + s(2));
-        MoveToEx(dc, cx - s(3), cy + h / 2 + s(2), nullptr);
-        LineTo(dc, cx + s(4), cy + h / 2 + s(2));
-        break;
-    }
     case Icon::Settings: {
-        // Clean geometric gear: outer ring with 8 crisp spokes + inner ring
-        const int r_in = s(2);
-        const int r_mid = s(5);
-        const int r_out = s(7);
-        Ellipse(dc, cx - r_mid, cy - r_mid, cx + r_mid + stroke, cy + r_mid + stroke);
-        Ellipse(dc, cx - r_in, cy - r_in, cx + r_in + stroke, cy + r_in + stroke);
+        // Refined Lucide-style gear: smooth center ring + 8 subtle teeth around outer ring
+        const float r_in = s(2.3f);
+        const float r_mid = s(5.1f);
+        const float r_out = s(6.9f);
+        g.DrawEllipse(&pen, cx - r_in, cy - r_in, r_in * 2.0f, r_in * 2.0f);
+        g.DrawEllipse(&pen, cx - r_mid, cy - r_mid, r_mid * 2.0f, r_mid * 2.0f);
         for (int i = 0; i < 8; ++i) {
-            const double angle = i * 3.14159265358979323846 / 4.0;
-            const int x0 = cx + static_cast<int>(std::lround(std::cos(angle) * r_mid));
-            const int y0 = cy + static_cast<int>(std::lround(std::sin(angle) * r_mid));
-            const int x1 = cx + static_cast<int>(std::lround(std::cos(angle) * r_out));
-            const int y1 = cy + static_cast<int>(std::lround(std::sin(angle) * r_out));
-            MoveToEx(dc, x0, y0, nullptr);
-            LineTo(dc, x1, y1);
+            const float a = static_cast<float>(i) * 3.14159265f / 4.0f;
+            const float ca = std::cos(a);
+            const float sa = std::sin(a);
+            g.DrawLine(&pen, cx + ca * r_mid, cy + sa * r_mid, cx + ca * r_out, cy + sa * r_out);
         }
-        break;
-    }
-    case Icon::Logs: {
-        const int w = s(11);
-        const int h = s(13);
-        RoundRect(dc, cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2, s(2), s(2));
-        for (int row = -1; row <= 1; ++row) {
-            const int ly = cy + row * s(3);
-            MoveToEx(dc, cx - s(3), ly, nullptr);
-            LineTo(dc, cx + (row == 1 ? s(2) : s(3)), ly);
-        }
-        break;
-    }
-    case Icon::Play: {
-        const POINT tri[] = {
-            {cx - s(3), cy - s(5)}, {cx + s(5), cy}, {cx - s(3), cy + s(5)}
-        };
-        SelectObject(dc, GetStockObject(DC_BRUSH));
-        SetDCBrushColor(dc, color);
-        Polygon(dc, tri, 3);
         break;
     }
     case Icon::Power: {
-        const int r = s(5);
-        Arc(dc, cx - r, cy - r, cx + r + stroke, cy + r + stroke,
-            cx - s(2), cy - r, cx + s(2), cy - r);
-        MoveToEx(dc, cx, cy - s(6), nullptr);
-        LineTo(dc, cx, cy);
+        const float r = s(5.5f);
+        // Open top arc from -52 deg to +232 deg (284 deg sweep)
+        g.DrawArc(&pen, cx - r, cy - r + s(0.5f), r * 2.0f, r * 2.0f, -52.0f, 284.0f);
+        g.DrawLine(&pen, cx, cy - s(6.5f), cx, cy - s(0.5f));
+        break;
+    }
+    case Icon::Restart: {
+        const float r = s(5.2f);
+        g.DrawArc(&pen, cx - r, cy - r, r * 2.0f, r * 2.0f, -45.0f, 295.0f);
+        g.DrawLine(&pen, cx + s(4.2f), cy - s(5.2f), cx + s(4.6f), cy - s(1.8f));
+        g.DrawLine(&pen, cx + s(4.6f), cy - s(1.8f), cx + s(1.2f), cy - s(2.2f));
+        break;
+    }
+    case Icon::Cpu: {
+        const float sz = s(8.6f);
+        Gdiplus::GraphicsPath body;
+        add_round_rect_path(body, cx - sz * 0.5f, cy - sz * 0.5f, sz, sz, s(1.6f));
+        g.DrawPath(&pen, &body);
+        const float core = s(3.2f);
+        Gdiplus::GraphicsPath inner;
+        add_round_rect_path(inner, cx - core * 0.5f, cy - core * 0.5f, core, core, s(0.6f));
+        g.DrawPath(&pen, &inner);
+        const float pin = s(2.0f);
+        const float off = s(2.1f);
+        const float h = sz * 0.5f;
+        for (float d : {-off, off}) {
+            g.DrawLine(&pen, cx + d, cy - h, cx + d, cy - h - pin);
+            g.DrawLine(&pen, cx + d, cy + h, cx + d, cy + h + pin);
+            g.DrawLine(&pen, cx - h, cy + d, cx - h - pin, cy + d);
+            g.DrawLine(&pen, cx + h, cy + d, cx + h + pin, cy + d);
+        }
+        break;
+    }
+    case Icon::Terminal: {
+        const float w = s(12.0f);
+        const float h = s(9.6f);
+        const float x0 = cx - w * 0.5f;
+        const float y0 = cy - h * 0.5f;
+        g.DrawRectangle(&pen, x0, y0, w, h);
+        g.DrawLine(&pen, cx - s(3.2f), cy - s(2.0f), cx - s(0.8f), cy);
+        g.DrawLine(&pen, cx - s(0.8f), cy, cx - s(3.2f), cy + s(2.0f));
+        g.DrawLine(&pen, cx + s(0.8f), cy + s(2.0f), cx + s(3.4f), cy + s(2.0f));
+        break;
+    }
+    case Icon::Logs: {
+        const float w = s(10.4f);
+        const float h = s(12.4f);
+        Gdiplus::GraphicsPath p;
+        add_round_rect_path(p, cx - w * 0.5f, cy - h * 0.5f, w, h, s(1.8f));
+        g.DrawPath(&pen, &p);
+        g.DrawLine(&pen, cx - s(2.6f), cy - s(2.4f), cx + s(2.6f), cy - s(2.4f));
+        g.DrawLine(&pen, cx - s(2.6f), cy + s(0.2f), cx + s(2.6f), cy + s(0.2f));
+        g.DrawLine(&pen, cx - s(2.6f), cy + s(2.8f), cx + s(1.2f), cy + s(2.8f));
+        break;
+    }
+    case Icon::Play: {
+        const Gdiplus::PointF pts[] = {
+            {cx - s(3.2f), cy - s(4.8f)},
+            {cx + s(4.8f), cy},
+            {cx - s(3.2f), cy + s(4.8f)}
+        };
+        g.FillPolygon(&brush, pts, 3);
         break;
     }
     case Icon::Folder: {
-        const int x0 = cx - s(6);
-        const int y0 = cy - s(5);
-        const int x1 = cx + s(6);
-        const int y1 = cy + s(5);
-        const POINT outline[] = {
-            {x0, y0 + s(2)}, {x0, y0}, {x0 + s(4), y0}, {x0 + s(6), y0 + s(2)},
-            {x1, y0 + s(2)}, {x1, y1}, {x0, y1}, {x0, y0 + s(2)}
-        };
-        Polyline(dc, outline, 8);
+        const float x0 = cx - s(6.2f);
+        const float y0 = cy - s(4.8f);
+        const float w = s(12.4f);
+        const float h = s(9.6f);
+        Gdiplus::GraphicsPath p;
+        p.AddLine(x0, y0 + s(2.0f), x0, y0 + s(0.5f));
+        p.AddLine(x0, y0 + s(0.5f), x0 + s(4.4f), y0 + s(0.5f));
+        p.AddLine(x0 + s(4.4f), y0 + s(0.5f), x0 + s(6.0f), y0 + s(2.2f));
+        p.AddLine(x0 + s(6.0f), y0 + s(2.2f), x0 + w, y0 + s(2.2f));
+        p.AddLine(x0 + w, y0 + s(2.2f), x0 + w, y0 + h);
+        p.AddLine(x0 + w, y0 + h, x0, y0 + h);
+        p.CloseFigure();
+        g.DrawPath(&pen, &p);
+        break;
+    }
+    case Icon::File: {
+        const float w = s(10.0f);
+        const float h = s(12.2f);
+        const float x0 = cx - w * 0.5f;
+        const float y0 = cy - h * 0.5f;
+        Gdiplus::GraphicsPath p;
+        add_round_rect_path(p, x0, y0, w, h, s(1.8f));
+        g.DrawPath(&pen, &p);
+        g.DrawLine(&pen, cx - s(2.6f), cy - s(2.2f), cx + s(2.6f), cy - s(2.2f));
+        g.DrawLine(&pen, cx - s(2.6f), cy + s(0.4f), cx + s(2.6f), cy + s(0.4f));
+        g.DrawLine(&pen, cx - s(2.6f), cy + s(3.0f), cx + s(1.2f), cy + s(3.0f));
         break;
     }
     case Icon::Refresh: {
-        const int r = s(5);
-        Arc(dc, cx - r, cy - r, cx + r + stroke, cy + r + stroke,
-            cx + s(3), cy - s(3), cx + r, cy);
-        MoveToEx(dc, cx + s(3), cy - s(5), nullptr);
-        LineTo(dc, cx + s(3), cy - s(2));
-        LineTo(dc, cx, cy - s(2));
+        const float r = s(5.2f);
+        g.DrawArc(&pen, cx - r, cy - r, r * 2.0f, r * 2.0f, -35.0f, 290.0f);
+        g.DrawLine(&pen, cx + s(4.4f), cy - s(5.0f), cx + s(4.6f), cy - s(1.6f));
+        g.DrawLine(&pen, cx + s(4.6f), cy - s(1.6f), cx + s(1.2f), cy - s(2.0f));
         break;
     }
     case Icon::Copy: {
-        const int w = s(8);
-        const int h = s(9);
-        Rectangle(dc, cx - s(2), cy - s(2), cx - s(2) + w, cy - s(2) + h);
-        const POINT back[] = {
-            {cx - s(2), cy - s(2) + h - s(2)},
-            {cx - s(5), cy - s(2) + h - s(2)},
-            {cx - s(5), cy - s(5)},
-            {cx - s(5) + w, cy - s(5)},
-            {cx - s(5) + w, cy - s(2)}
+        Gdiplus::GraphicsPath front;
+        add_round_rect_path(front, cx - s(1.5f), cy - s(1.5f), s(7.2f), s(8.2f), s(1.4f));
+        g.DrawPath(&pen, &front);
+        const Gdiplus::PointF back[] = {
+            {cx - s(1.5f), cy + s(4.4f)},
+            {cx - s(4.8f), cy + s(4.4f)},
+            {cx - s(4.8f), cy - s(5.2f)},
+            {cx + s(2.4f), cy - s(5.2f)},
+            {cx + s(2.4f), cy - s(1.5f)}
         };
-        Polyline(dc, back, 5);
-        break;
-    }
-    case Icon::Back: {
-        MoveToEx(dc, cx + s(5), cy, nullptr);
-        LineTo(dc, cx - s(4), cy);
-        const POINT head[] = {
-            {cx, cy - s(4)}, {cx - s(4), cy}, {cx, cy + s(4)}
-        };
-        Polyline(dc, head, 3);
+        g.DrawLines(&pen, back, 5);
         break;
     }
     case Icon::Plus: {
-        const int r = s(5);
-        MoveToEx(dc, cx - r, cy, nullptr);
-        LineTo(dc, cx + r + stroke, cy);
-        MoveToEx(dc, cx, cy - r, nullptr);
-        LineTo(dc, cx, cy + r + stroke);
+        const float r = s(4.6f);
+        g.DrawLine(&pen, cx - r, cy, cx + r, cy);
+        g.DrawLine(&pen, cx, cy - r, cx, cy + r);
         break;
     }
     case Icon::Minus: {
-        const int r = s(5);
-        MoveToEx(dc, cx - r, cy, nullptr);
-        LineTo(dc, cx + r + stroke, cy);
+        const float r = s(4.6f);
+        g.DrawLine(&pen, cx - r, cy, cx + r, cy);
         break;
     }
     case Icon::Minimize: {
-        const int half = s(5);
-        RECT line{cx - half, cy, cx + half, cy + stroke};
-        fill_rect(dc, line, color);
+        Gdiplus::Pen thin(gp_color(color), std::max(1.0f, s(1.1f)));
+        g.DrawLine(&thin, cx - s(4.8f), cy, cx + s(4.8f), cy);
         break;
     }
     case Icon::Maximize: {
-        const int sz = s(10);
-        Rectangle(dc, cx - sz / 2, cy - sz / 2, cx - sz / 2 + sz, cy - sz / 2 + sz);
+        Gdiplus::Pen thin(gp_color(color), std::max(1.0f, s(1.1f)));
+        const float sz = s(9.4f);
+        Gdiplus::GraphicsPath p;
+        add_round_rect_path(p, cx - sz * 0.5f, cy - sz * 0.5f, sz, sz, s(1.2f));
+        g.DrawPath(&thin, &p);
         break;
     }
     case Icon::Restore: {
-        const int sz = s(8);
-        const int off = s(2);
-        const int x0 = cx - sz / 2 - off / 2;
-        const int y0 = cy - sz / 2 + off / 2;
-        const POINT back[] = {
-            {x0 + off, y0}, {x0 + off, y0 - off}, {x0 + off + sz, y0 - off},
-            {x0 + off + sz, y0 - off + sz}, {x0 + sz, y0 - off + sz}
+        Gdiplus::Pen thin(gp_color(color), std::max(1.0f, s(1.1f)));
+        const float sz = s(7.8f);
+        const float off = s(2.0f);
+        const float x0 = cx - sz * 0.5f - off * 0.5f;
+        const float y0 = cy - sz * 0.5f + off * 0.5f;
+        Gdiplus::GraphicsPath front;
+        add_round_rect_path(front, x0, y0, sz, sz, s(1.0f));
+        g.DrawPath(&thin, &front);
+        const Gdiplus::PointF back[] = {
+            {x0 + off, y0},
+            {x0 + off, y0 - off},
+            {x0 + off + sz, y0 - off},
+            {x0 + off + sz, y0 - off + sz},
+            {x0 + sz, y0 - off + sz}
         };
-        Polyline(dc, back, 5);
-        Rectangle(dc, x0, y0, x0 + sz + stroke, y0 + sz + stroke);
+        g.DrawLines(&thin, back, 5);
         break;
     }
     case Icon::Close: {
-        const int half = s(5);
-        MoveToEx(dc, cx - half, cy - half, nullptr);
-        LineTo(dc, cx + half + stroke, cy + half + stroke);
-        MoveToEx(dc, cx + half, cy - half, nullptr);
-        LineTo(dc, cx - half - stroke, cy + half + stroke);
+        Gdiplus::Pen thin(gp_color(color), std::max(1.15f, s(1.2f)));
+        thin.SetStartCap(Gdiplus::LineCapRound);
+        thin.SetEndCap(Gdiplus::LineCapRound);
+        const float r = s(4.6f);
+        g.DrawLine(&thin, cx - r, cy - r, cx + r, cy + r);
+        g.DrawLine(&thin, cx + r, cy - r, cx - r, cy + r);
         break;
     }
     case Icon::Alert: {
-        const int r = s(6);
-        Ellipse(dc, cx - r, cy - r, cx + r + stroke, cy + r + stroke);
-        MoveToEx(dc, cx, cy - s(3), nullptr);
-        LineTo(dc, cx, cy + s(1));
-        RECT dot{cx, cy + s(2), cx + stroke, cy + s(3) + stroke};
-        fill_rect(dc, dot, color);
+        const float r = s(6.2f);
+        g.DrawEllipse(&pen, cx - r, cy - r, r * 2.0f, r * 2.0f);
+        g.DrawLine(&pen, cx, cy - s(2.8f), cx, cy + s(0.6f));
+        g.FillEllipse(&brush, cx - s(0.9f), cy + s(2.3f), s(1.8f), s(1.8f));
+        break;
+    }
+    case Icon::Disc: {
+        const float r_out = s(6.0f);
+        const float r_in = s(2.0f);
+        g.DrawEllipse(&pen, cx - r_out, cy - r_out, r_out * 2.0f, r_out * 2.0f);
+        g.DrawEllipse(&pen, cx - r_in, cy - r_in, r_in * 2.0f, r_in * 2.0f);
         break;
     }
     }
-
-    SelectObject(dc, old_brush);
-    SelectObject(dc, old_pen);
-    DeleteObject(pen);
 }
 
 } // namespace theme

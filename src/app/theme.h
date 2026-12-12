@@ -4,53 +4,54 @@
 
 namespace theme {
 
-constexpr COLORREF chrome_bg     = RGB(17, 18, 22);
-constexpr COLORREF canvas_bg     = RGB(13, 14, 18);
-constexpr COLORREF surface_bg    = RGB(24, 26, 32);
-constexpr COLORREF surface_alt   = RGB(20, 22, 28);
-constexpr COLORREF hover_bg      = RGB(34, 37, 46);
-constexpr COLORREF active_bg     = RGB(44, 48, 60);
-constexpr COLORREF border_subtle = RGB(40, 43, 52);
-constexpr COLORREF border_strong = RGB(58, 63, 76);
+constexpr COLORREF chrome_bg     = RGB(17, 18, 23);
+constexpr COLORREF canvas_bg     = RGB(12, 13, 17);
+constexpr COLORREF drawer_bg     = RGB(20, 22, 29);
+constexpr COLORREF surface_bg    = RGB(26, 29, 37);
+constexpr COLORREF surface_alt   = RGB(18, 20, 26);
+constexpr COLORREF hover_bg      = RGB(36, 40, 51);
+constexpr COLORREF active_bg     = RGB(46, 51, 65);
+constexpr COLORREF border_subtle = RGB(38, 42, 53);
+constexpr COLORREF border_strong = RGB(58, 64, 80);
 
-constexpr COLORREF accent        = RGB(124, 196, 232);
-constexpr COLORREF accent_hover  = RGB(148, 211, 242);
-constexpr COLORREF accent_press  = RGB(100, 172, 209);
-constexpr COLORREF accent_ink    = RGB(14, 20, 25);
+constexpr COLORREF accent        = RGB(108, 196, 242);
+constexpr COLORREF accent_hover  = RGB(136, 210, 248);
+constexpr COLORREF accent_press  = RGB(86, 172, 220);
+constexpr COLORREF accent_ink    = RGB(12, 18, 24);
 
-constexpr COLORREF text_primary  = RGB(230, 234, 240);
-constexpr COLORREF text_secondary= RGB(148, 156, 170);
-constexpr COLORREF text_muted    = RGB(104, 112, 126);
+constexpr COLORREF text_primary  = RGB(232, 236, 243);
+constexpr COLORREF text_secondary= RGB(152, 160, 176);
+constexpr COLORREF text_muted    = RGB(102, 110, 126);
 
-constexpr COLORREF status_ok     = RGB(74, 222, 128);
+constexpr COLORREF status_ok     = RGB(66, 214, 140);
 constexpr COLORREF status_warn   = RGB(245, 183, 89);
-constexpr COLORREF status_err    = RGB(235, 92, 92);
-constexpr COLORREF status_idle   = RGB(110, 118, 132);
+constexpr COLORREF status_err    = RGB(240, 100, 100);
+constexpr COLORREF status_idle   = RGB(106, 114, 130);
 
-constexpr COLORREF danger_bg     = RGB(78, 34, 34);
-constexpr COLORREF danger_hover  = RGB(104, 42, 42);
-constexpr COLORREF danger_border = RGB(148, 58, 58);
-constexpr COLORREF danger_text   = RGB(255, 196, 196);
+constexpr COLORREF danger_bg     = RGB(64, 28, 32);
+constexpr COLORREF danger_hover  = RGB(88, 36, 40);
+constexpr COLORREF danger_border = RGB(138, 56, 62);
+constexpr COLORREF danger_text   = RGB(255, 188, 188);
 constexpr COLORREF close_hover   = RGB(196, 43, 28);
 constexpr COLORREF close_press   = RGB(162, 34, 22);
 
-constexpr COLORREF banner_warn_bg     = RGB(48, 38, 22);
+constexpr COLORREF banner_warn_bg     = RGB(46, 36, 20);
 constexpr COLORREF banner_warn_border = RGB(112, 84, 38);
-constexpr COLORREF banner_info_bg     = RGB(22, 38, 48);
-constexpr COLORREF banner_info_border = RGB(52, 92, 116);
+constexpr COLORREF banner_info_bg     = RGB(20, 36, 48);
+constexpr COLORREF banner_info_border = RGB(50, 92, 118);
 
 enum class Icon {
-    Home,
-    Terminal,
-    Screen,
     Settings,
+    Cpu,
+    Terminal,
     Logs,
     Play,
     Power,
+    Restart,
     Folder,
+    File,
     Refresh,
     Copy,
-    Back,
     Plus,
     Minus,
     Minimize,
@@ -58,6 +59,7 @@ enum class Icon {
     Restore,
     Close,
     Alert,
+    Disc,
 };
 
 struct DoubleBuffer {
@@ -74,6 +76,9 @@ struct DoubleBuffer {
     operator HDC() const { return dc ? dc : target; }
 };
 
+void init_graphics();
+void shutdown_graphics();
+
 int scale(unsigned dpi, int value);
 unsigned window_dpi(HWND window);
 HFONT make_ui_font(unsigned dpi, int points, int weight = FW_NORMAL);
@@ -83,8 +88,8 @@ const wchar_t* preferred_mono_face();
 void fill_rect(HDC dc, const RECT& rect, COLORREF color);
 void draw_hline(HDC dc, int x0, int x1, int y, COLORREF color);
 void draw_vline(HDC dc, int x, int y0, int y1, COLORREF color);
-void draw_round_rect(HDC dc, const RECT& rect, COLORREF fill, COLORREF border, int radius);
-void draw_circle(HDC dc, int cx, int cy, int radius, COLORREF color);
+void draw_round_rect(HDC dc, const RECT& rect, COLORREF fill, COLORREF border, int radius, float border_w = 1.0f);
+void draw_circle(HDC dc, float cx, float cy, float radius, COLORREF color);
 void draw_text(HDC dc, const wchar_t* text, RECT rect, HFONT font, COLORREF color,
                UINT flags = DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
 void draw_toggle(HDC dc, const RECT& rect, bool checked, bool hovered, unsigned dpi);

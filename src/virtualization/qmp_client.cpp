@@ -97,6 +97,12 @@ bool request_powerdown(HANDLE pipe, HANDLE cancel)
     return write_vm_pipe(pipe, cancel, request, sizeof(request) - 1);
 }
 
+bool request_reset(HANDLE pipe, HANDLE cancel)
+{
+    const char request[] = "{\"execute\":\"system_reset\",\"id\":5}\r\n";
+    return write_vm_pipe(pipe, cancel, request, sizeof(request) - 1);
+}
+
 bool resize_console(HANDLE pipe, HANDLE cancel, uint32_t size)
 {
     const auto request = "{\"execute\":\"qom-set\",\"arguments\":{\"path\":\"/chardevs/kapsel-shell\","

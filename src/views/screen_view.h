@@ -11,7 +11,6 @@ public:
     struct Callbacks {
         std::function<void(bool, uint32_t, uint32_t)> on_key;
         std::function<void(uint8_t, uint16_t, uint16_t)> on_pointer;
-        std::function<void()> on_ctrl_alt_del;
         std::function<void(int, int)> on_resolution;
     };
 
@@ -33,7 +32,6 @@ private:
     static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp);
     LRESULT handle(UINT message, WPARAM wp, LPARAM lp);
     RECT fit_rect(const RECT& client) const;
-    RECT cad_button_rect(const RECT& client) const;
     void send_mouse(LPARAM lp, uint8_t extra_mask = 0);
     void paint();
 
@@ -46,6 +44,5 @@ private:
     int fb_w_ = 0;
     int fb_h_ = 0;
     uint8_t buttons_ = 0;
-    bool cad_hover_ = false;
     std::wstring placeholder_;
 };

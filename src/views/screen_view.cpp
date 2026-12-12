@@ -120,14 +120,6 @@ RECT ScreenView::fit_rect(const RECT& client) const
     return {x, y, x + w, y + h};
 }
 
-RECT ScreenView::cad_button_rect(const RECT& client) const
-{
-    const int w = theme::scale(dpi_, 102);
-    const int h = theme::scale(dpi_, 26);
-    const int margin = theme::scale(dpi_, 10);
-    return {client.right - margin - w, margin, client.right - margin, margin + h};
-}
-
 void ScreenView::send_mouse(LPARAM lp, uint8_t extra_mask)
 {
     if (fb_w_ <= 0 || fb_h_ <= 0 || !callbacks_.on_pointer) return;
@@ -167,14 +159,6 @@ void ScreenView::paint()
             SetBrushOrgEx(dc, 0, 0, nullptr);
             StretchDIBits(dc, dst.left, dst.top, dst.right - dst.left, dst.bottom - dst.top,
                           0, 0, fb_w_, fb_h_, pixels_.data(), &bmi, DIB_RGB_COLORS, SRCCOPY);
-
-            const RECT cad = cad_button_rect(client);
-            theme::draw_round_rect(dc, cad,
-                                   cad_hover_ ? theme::hover_bg : theme::surface_bg,
-                                   theme::border_strong, theme::scale(dpi_, 6));
-            theme::draw_text(dc, L"Ctrl+Alt+Del", cad, font_ui_,
-                             cad_hover_ ? theme::text_primary : theme::text_secondary,
-                             DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
         } else {
             const wchar_t* msg = placeholder_.empty() ? L"正在等待图形输出…" : placeholder_.c_str();
             theme::draw_text(dc, msg, client, font_ui_, theme::text_muted,
@@ -201,37 +185,19 @@ LRESULT ScreenView::handle(UINT message, WPARAM wp, LPARAM lp)
     switch (message) {
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: paint(); return 0;
-    case WM_LBUTTONDOWN: {
+    case WM_LBUTTONDOWN:
         SetFocus(window_);
-        RECT client{};
-        GetClientRect(window_, &client);
-        const RECT cad = cad_button_rect(client);
-        POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-        if (fb_w_ > 0 && PtInRect(&cad, pt)) {
-            if (callbacks_.on_ctrl_alt_del) callbacks_.on_ctrl_alt_del();
-            return 0;
-        }
         buttons_ |= 1;
         send_mouse(lp);
         return 0;
-    }
     case WM_LBUTTONUP:    buttons_ &= ~1; send_mouse(lp); return 0;
     case WM_MBUTTONDOWN:  SetFocus(window_); buttons_ |= 2; send_mouse(lp); return 0;
     case WM_MBUTTONUP:    buttons_ &= ~2; send_mouse(lp); return 0;
     case WM_RBUTTONDOWN:  SetFocus(window_); buttons_ |= 4; send_mouse(lp); return 0;
     case WM_RBUTTONUP:    buttons_ &= ~4; send_mouse(lp); return 0;
-    case WM_MOUSEMOVE: {
-        RECT client{};
-        GetClientRect(window_, &client);
-        const RECT cad = cad_button_rect(client);
-        const bool over = fb_w_ > 0 && PtInRect(&cad, {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
-        if (over != cad_hover_) {
-            cad_hover_ = over;
-            InvalidateRect(window_, &cad, FALSE);
-        }
-        if (!over) send_mouse(lp);
+    case WM_MOUSEMOVE:
+        send_mouse(lp);
         return 0;
-    }
     case WM_MOUSEWHEEL: {
         const int delta = GET_WHEEL_DELTA_WPARAM(wp);
         const uint8_t bit = delta > 0 ? 8 : 16;

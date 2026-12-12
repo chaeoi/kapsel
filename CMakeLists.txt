@@ -50,11 +50,10 @@ add_executable(Kapsel WIN32
     src/app/app_window.cpp
     src/app/theme.cpp
     src/app/settings.cpp
-    src/views/home_view.cpp
+    src/views/empty_view.cpp
+    src/views/settings_window.cpp
     src/views/terminal_view.cpp
     src/views/screen_view.cpp
-    src/views/settings_view.cpp
-    src/views/logs_view.cpp
     src/diagnostics/session_log.cpp
     src/virtualization/boot_config.cpp
     src/virtualization/qmp_client.cpp
@@ -65,7 +64,7 @@ target_compile_features(Kapsel PRIVATE cxx_std_17)
 target_compile_definitions(Kapsel PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX
     _WIN32_WINNT=0x0A00)
 target_include_directories(Kapsel PRIVATE src ${CMAKE_CURRENT_BINARY_DIR}/generated)
-target_link_libraries(Kapsel PRIVATE vterm yaml ws2_32 imm32 dwmapi comctl32 gdi32 shell32 advapi32 bcrypt)
+target_link_libraries(Kapsel PRIVATE vterm yaml ws2_32 imm32 dwmapi comctl32 gdi32 gdiplus shell32 advapi32 bcrypt)
 if(MINGW)
     target_compile_options(vterm PRIVATE -Wno-attributes)
     target_compile_options(Kapsel PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wpedantic>)
