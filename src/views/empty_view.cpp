@@ -3,6 +3,7 @@
 
 #include <windowsx.h>
 #include <algorithm>
+#include <cwchar>
 
 EmptyView::EmptyView(HWND parent, unsigned dpi, std::function<void(Action)> on_action)
     : on_action_(std::move(on_action)), dpi_(dpi ? dpi : 96)
@@ -55,12 +56,11 @@ void EmptyView::set_dpi(unsigned dpi)
     InvalidateRect(window_, nullptr, FALSE);
 }
 
-void EmptyView::update(const std::wstring& directory, const BootConfig& config, const VmOptions& options,
+void EmptyView::update(const std::wstring& directory, const AppConfig& config,
                        bool recovery_available, const std::wstring& error_text)
 {
     directory_ = directory;
     config_ = config;
-    options_ = options;
     recovery_available_ = recovery_available;
     error_text_ = error_text;
     InvalidateRect(window_, nullptr, FALSE);
@@ -97,33 +97,29 @@ void EmptyView::paint()
         const int total_h = s(64) + s(16) + s(32) + s(24) + err_gap + err_h + s(24) + s(40) + s(24) + s(24);
         int y = std::max(s(28), (ch - total_h) / 2 - s(10));
 
-        // 64x64 redesigned Kapsel icon
         const int icon_sz = s(64);
         if (mark_) {
             DrawIconEx(dc, (cw - icon_sz) / 2, y, mark_, icon_sz, icon_sz, 0, nullptr, DI_NORMAL);
         }
         y += icon_sz + s(16);
 
-        // VM Name
         theme::draw_text(dc, config_.name.empty() ? L"Kapsel" : config_.name.c_str(),
                          {s(24), y, cw - s(24), y + s(32)}, font_title_, theme::text_primary,
                          DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
         y += s(34);
 
-        // Concise metadata line
         const std::wstring disk_str = !config_.disk.empty()
-            ? portable_display_path(directory_, config_.disk)
-            : portable_display_path(directory_, config_.iso);
+            ? portable_display_path(directory_, resolve_media_path(directory_, config_.disk))
+            : portable_display_path(directory_, resolve_media_path(directory_, config_.iso));
         const std::wstring meta = (config_.terminal ? L"终端" : L"图形屏") +
             std::wstring(L"  ·  ") + disk_str + L"  ·  " +
-            std::to_wstring(options_.cpus) + L" vCPU · " +
-            std::to_wstring(options_.memory_mib) + L" MiB · " +
-            (options_.whpx ? L"WHPX" : L"TCG");
+            std::to_wstring(config_.cpus) + L" vCPU · " +
+            std::to_wstring(config_.memory_mib) + L" MiB · " +
+            (config_.whpx ? L"WHPX" : L"TCG");
         theme::draw_text(dc, meta.c_str(), {s(24), y, cw - s(24), y + s(22)}, font_sub_, theme::text_muted,
                          DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
         y += s(22);
 
-        // Error card if present
         if (has_err) {
             y += s(18);
             const int ew = std::min(s(440), std::max(s(280), cw - s(64)));
@@ -138,7 +134,6 @@ void EmptyView::paint()
             y += err_h;
         }
 
-        // Primary Pill CTA Button (+ optional Retry Disk when ISO recovery is primary)
         y += s(26);
         const int btn_h = s(40);
         auto draw_primary_pill = [&](const RECT& r, int idx, const wchar_t* label) {
@@ -186,13 +181,12 @@ void EmptyView::paint()
         }
         y += btn_h + s(22);
 
-        // Quiet secondary links row
         const struct { Action action; const wchar_t* label; int w; } links[] = {
             {Action::OpenSettings, L"虚拟机设置", s(76)},
             {Action::OpenLogs,     L"查看日志",   s(66)},
-            {Action::OpenFolder,   L"打开目录",   s(66)},
+            {Action::OpenFolder,   L"打开数据目录", s(82)},
         };
-        const int sep_w = s(18);
+        const int sep_w = s(16);
         int total_lw = links[0].w + links[1].w + links[2].w + sep_w * 2;
         int lx = (cw - total_lw) / 2;
         for (int i = 0; i < 3; ++i) {

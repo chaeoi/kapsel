@@ -21,13 +21,19 @@ constexpr PowerEntry power_items[] = {
     {theme::Icon::Restart, L"重启虚拟机", L"Reset", false, false},
     {theme::Icon::Alert,   L"强制关闭",   L"Force", true,  true},
 };
+
+int frame_metric(int metric, unsigned dpi)
+{
+    using MetricForDpiFn = int (WINAPI*)(int, UINT);
+    static const auto fn = reinterpret_cast<MetricForDpiFn>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetSystemMetricsForDpi")));
+    const int val = fn ? fn(metric, dpi) : GetSystemMetrics(metric);
+    return val > 0 ? val : GetSystemMetrics(metric);
+}
 }
 
 AppWindow::AppWindow(std::wstring directory)
-    : directory_(std::move(directory)), options_(read_settings(directory_))
-{
-    reload_config();
-}
+    : directory_(std::move(directory)), config_(read_config(directory_)) {}
 
 AppWindow::~AppWindow()
 {
@@ -35,20 +41,7 @@ AppWindow::~AppWindow()
     if (title_icon_) DestroyIcon(title_icon_);
     if (font_title_) DeleteObject(font_title_);
     if (font_sub_) DeleteObject(font_sub_);
-    if (font_btn_) DeleteObject(font_btn_);
     if (font_banner_) DeleteObject(font_banner_);
-}
-
-void AppWindow::reload_config()
-{
-    BootConfig loaded;
-    std::wstring err;
-    if (read_boot_config(directory_, loaded, err)) {
-        config_ = std::move(loaded);
-        config_error_.clear();
-    } else {
-        config_error_ = std::move(err);
-    }
 }
 
 bool AppWindow::has_banner() const
@@ -56,23 +49,14 @@ bool AppWindow::has_banner() const
     return (state_ == VmState::StopTimeout && !timeout_banner_dismissed_) || !notice_banner_.empty();
 }
 
-bool AppWindow::iso_available() const
-{
-    if (config_.iso.empty()) return false;
-    const DWORD attr = GetFileAttributesW(config_.iso.c_str());
-    return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
-}
-
 void AppWindow::rebuild_fonts()
 {
     if (font_title_) DeleteObject(font_title_);
     if (font_sub_) DeleteObject(font_sub_);
-    if (font_btn_) DeleteObject(font_btn_);
     if (font_banner_) DeleteObject(font_banner_);
 
     font_title_  = theme::make_ui_font(dpi_, 9, FW_SEMIBOLD);
     font_sub_    = theme::make_ui_font(dpi_, 8, FW_NORMAL);
-    font_btn_    = theme::make_ui_font(dpi_, 8, FW_SEMIBOLD);
     font_banner_ = theme::make_ui_font(dpi_, 9, FW_NORMAL);
 }
 
@@ -93,6 +77,7 @@ bool AppWindow::create(HINSTANCE instance, const wchar_t* window_class, int show
     cls.lpfnWndProc = dispatch;
     cls.hInstance = instance;
     cls.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    cls.hbrBackground = CreateSolidBrush(theme::canvas_bg);
     cls.lpszClassName = window_class;
     cls.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(IDI_KAPSEL));
     cls.hIconSm = static_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(IDI_KAPSEL),
@@ -115,10 +100,12 @@ bool AppWindow::create(HINSTANCE instance, const wchar_t* window_class, int show
     dpi_ = GetDpiForSystem();
     if (!dpi_) dpi_ = 96;
 
-    const int width = px(980);
-    const int height = px(640);
+    const int width = px(1000);
+    const int height = px(650);
     const std::wstring title = L"Kapsel - " + config_.name;
-    constexpr DWORD style = WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_CLIPCHILDREN;
+    // Keep WS_OVERLAPPEDWINDOW (WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX)
+    // so Windows 10/11 DWM renders the modern thin dark frame with ZERO classic white sizing border!
+    constexpr DWORD style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
     int x = CW_USEDEFAULT;
     int y = CW_USEDEFAULT;
     RECT work{};
@@ -162,19 +149,11 @@ void AppWindow::start_vm(bool recover)
 {
     if (state_ != VmState::Stopped) return;
     close_power_menu();
-    reload_config();
     error_text_.clear();
     guest_title_.clear();
     recovery_available_ = false;
     exit_after_stop_ = false;
     timeout_banner_dismissed_ = false;
-
-    if (!config_error_.empty()) {
-        error_text_ = config_error_;
-        update_visible_view();
-        refresh_views();
-        return;
-    }
 
     const bool install = recover || config_.disk.empty();
     running_terminal_ = !install && config_.terminal;
@@ -186,7 +165,7 @@ void AppWindow::start_vm(bool recover)
         screen_->set_placeholder(L"正在启动 " + config_.name + L"…");
     }
 
-    if (session_->start(options_, terminal_->cols(), terminal_->rows(), recover)) {
+    if (session_->start(config_, terminal_->cols(), terminal_->rows(), recover)) {
         state_ = VmState::Starting;
     } else {
         error_text_ = L"无法启动虚拟机后台会话。";
@@ -211,16 +190,22 @@ void AppWindow::request_shutdown(bool force)
     refresh_views();
 }
 
+void AppWindow::reset_working_disk()
+{
+    if (state_ != VmState::Stopped) return;
+    const std::wstring disk_path = resolve_media_path(directory_, config_.disk);
+    if (!disk_path.empty()) {
+        DeleteFileW(disk_path.c_str());
+        notice_banner_ = L"已重置工作磁盘，下次启动将从内置系统镜像重新初始化。";
+        refresh_views();
+    }
+}
+
 void AppWindow::open_settings(SettingsWindow::Page page)
 {
     close_power_menu();
     if (!settings_win_) return;
-    const std::wstring disk_str = !config_.disk.empty()
-        ? portable_display_path(directory_, config_.disk)
-        : portable_display_path(directory_, config_.iso);
-    const std::wstring summary = L"当前镜像：" + config_.name + L"  ·  " +
-        (config_.terminal ? L"VirtIO 终端 (hvc0)" : L"图形屏 (VNC)") + L"  ·  " + disk_str;
-    settings_win_->set_state(options_, state_ != VmState::Stopped, iso_available(), summary);
+    settings_win_->set_state(config_, state_ != VmState::Stopped);
     settings_win_->show(page);
     InvalidateRect(window_, nullptr, FALSE);
 }
@@ -256,10 +241,10 @@ void AppWindow::refresh_views()
     const std::wstring title = L"Kapsel - " + config_.name;
     SetWindowTextW(window_, title.c_str());
     if (empty_view_) {
-        empty_view_->update(directory_, config_, options_, recovery_available_, error_text_);
+        empty_view_->update(directory_, config_, recovery_available_, error_text_);
     }
     if (settings_win_) {
-        settings_win_->set_state(options_, state_ != VmState::Stopped, iso_available());
+        settings_win_->set_state(config_, state_ != VmState::Stopped);
     }
     layout_children();
     InvalidateRect(window_, nullptr, FALSE);
@@ -271,14 +256,12 @@ void AppWindow::layout_children()
     GetClientRect(window_, &client);
     update_chrome_rects(client);
 
-    const int side = IsZoomed(window_) ? 0 : 1;
     const int top = title_bar_height() + banner_height();
-    const int bottom = std::max(top, static_cast<int>(client.bottom) - side);
-    const int w = std::max(0, static_cast<int>(client.right - client.left) - side * 2);
-    const int h = std::max(0, bottom - top);
+    const int w = std::max(0, static_cast<int>(client.right - client.left));
+    const int h = std::max(0, static_cast<int>(client.bottom - top));
 
     auto place = [&](HWND child) {
-        if (child) MoveWindow(child, side, top, w, h, TRUE);
+        if (child) MoveWindow(child, 0, top, w, h, TRUE);
     };
     if (terminal_) place(terminal_->handle());
     if (screen_) place(screen_->handle());
@@ -291,12 +274,10 @@ void AppWindow::update_chrome_rects(const RECT& client)
     const int cap_w = px(46);
     const int tool_w = px(38);
 
-    // Right window controls
     rc_close_ = {client.right - cap_w, 0, client.right, bar_h};
     rc_max_   = {rc_close_.left - cap_w, 0, rc_close_.left, bar_h};
     rc_min_   = {rc_max_.left - cap_w, 0, rc_max_.left, bar_h};
 
-    // Right toolbar: Settings + Power (when active) + optional Ctrl+Alt+Del (screen mode)
     int rx = rc_min_.left - px(8);
     rc_settings_ = {rx - tool_w, px(4), rx, bar_h - px(4)};
     rx = rc_settings_.left - px(4);
@@ -315,7 +296,6 @@ void AppWindow::update_chrome_rects(const RECT& client)
         rc_cad_ = {};
     }
 
-    // Inline banner action buttons
     rc_banner_primary_ = {};
     rc_banner_secondary_ = {};
     if (has_banner()) {
@@ -358,12 +338,11 @@ void AppWindow::activate_chrome(ChromeHit hit)
         if (session_) session_->send_ctrl_alt_del();
         break;
     case HitPower:
-        if (state_ == VmState::Stopped) start_vm(recovery_available_);
-        else show_power_menu();
+        show_power_menu();
         break;
     case HitSettings:
         if (settings_win_ && settings_win_->visible()) settings_win_->hide();
-        else open_settings(SettingsWindow::Page::Hardware);
+        else open_settings(SettingsWindow::Page::Vm);
         break;
     case HitMin:
         ShowWindow(window_, SW_MINIMIZE);
@@ -620,15 +599,16 @@ void AppWindow::on_empty_action(EmptyView::Action action)
     switch (action) {
     case EmptyView::Action::StartVm:       start_vm(false); break;
     case EmptyView::Action::StartIso:      start_vm(true); break;
-    case EmptyView::Action::OpenSettings:  open_settings(SettingsWindow::Page::Hardware); break;
+    case EmptyView::Action::OpenSettings:  open_settings(SettingsWindow::Page::Vm); break;
     case EmptyView::Action::OpenLogs:      open_settings(SettingsWindow::Page::Logs); break;
-    case EmptyView::Action::OpenFolder:    open_path(directory_); break;
+    case EmptyView::Action::OpenFolder:    open_path(directory_ + L"\\data"); break;
     case EmptyView::Action::BackgroundClick: break;
     }
 }
 
 void AppWindow::open_path(const std::wstring& path) const
 {
+    CreateDirectoryW(path.c_str(), nullptr);
     ShellExecuteW(window_, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
@@ -645,6 +625,9 @@ void AppWindow::paint_chrome()
         HDC dc = buf;
         const int bar_h = title_bar_height();
 
+        // Always paint full client background dark so no white pixels ever bleed through
+        theme::fill_rect(dc, client, theme::canvas_bg);
+
         // Top minimalist title bar
         theme::fill_rect(dc, {0, 0, client.right, bar_h}, theme::chrome_bg);
         theme::draw_hline(dc, 0, client.right, bar_h - 1, theme::border_subtle);
@@ -660,7 +643,6 @@ void AppWindow::paint_chrome()
         const int right_bound = (rc_cad_.left > 0 ? rc_cad_.left :
                                  rc_power_.left > 0 ? rc_power_.left : rc_settings_.left) - px(16);
 
-        // Measure VM Name width
         SIZE name_sz{};
         {
             HGDIOBJ prev = SelectObject(dc, font_title_);
@@ -673,7 +655,6 @@ void AppWindow::paint_chrome()
             lx += name_w + px(10);
         }
 
-        // Live anti-aliased status dot
         const COLORREF dot =
             state_ == VmState::Running ? theme::status_ok :
             (state_ == VmState::Preparing || state_ == VmState::Starting ||
@@ -685,7 +666,6 @@ void AppWindow::paint_chrome()
             lx += px(13);
         }
 
-        // Subtle secondary text (transition status OR guest OSC title)
         std::wstring sub;
         if (state_ == VmState::Preparing) sub = L"准备磁盘…";
         else if (state_ == VmState::Starting) sub = L"启动中…";
@@ -759,7 +739,7 @@ void AppWindow::paint_chrome()
         draw_cap(HitMax, rc_max_, IsZoomed(window_) ? theme::Icon::Restore : theme::Icon::Maximize);
         draw_cap(HitClose, rc_close_, theme::Icon::Close, true);
 
-        // Optional inline non-blocking banner (shutdown timeout / config notice)
+        // Optional inline non-blocking banner
         if (has_banner()) {
             const bool is_timeout = (state_ == VmState::StopTimeout && !timeout_banner_dismissed_);
             RECT brc{0, bar_h, client.right, bar_h + banner_height()};
@@ -792,14 +772,6 @@ void AppWindow::paint_chrome()
                 theme::draw_text(dc, L"知道了", rc_banner_primary_, font_sub_, theme::text_primary,
                                  DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
             }
-        }
-
-        // Subtle 1px outer frame border when restored
-        if (!IsZoomed(window_)) {
-            theme::draw_hline(dc, 0, client.right, 0, theme::border_subtle);
-            theme::draw_hline(dc, 0, client.right, client.bottom - 1, theme::border_subtle);
-            theme::draw_vline(dc, 0, 0, client.bottom, theme::border_subtle);
-            theme::draw_vline(dc, client.right - 1, 0, client.bottom, theme::border_subtle);
         }
     }
     EndPaint(window_, &ps);
@@ -834,18 +806,18 @@ LRESULT AppWindow::handle(UINT message, WPARAM wp, LPARAM lp)
             if (session_) session_->resize_console(cols, rows);
         };
         tcb.on_font_size = [this](unsigned pt) {
-            options_.font_size = pt;
-            write_settings(directory_, options_);
-            if (settings_win_) settings_win_->set_state(options_, state_ != VmState::Stopped, iso_available());
+            config_.font_size = pt;
+            write_config(directory_, config_);
+            if (settings_win_) settings_win_->set_state(config_, state_ != VmState::Stopped);
         };
         tcb.on_title = [this](const std::wstring& title) {
             guest_title_ = title;
             InvalidateRect(window_, nullptr, FALSE);
         };
         tcb.on_open_settings = [this] {
-            open_settings(SettingsWindow::Page::Hardware);
+            open_settings(SettingsWindow::Page::Vm);
         };
-        terminal_ = std::make_unique<TerminalView>(window_, dpi_, options_.font_size, std::move(tcb));
+        terminal_ = std::make_unique<TerminalView>(window_, dpi_, config_.font_size, std::move(tcb));
 
         ScreenView::Callbacks scb{};
         scb.on_key = [this](bool down, uint32_t sym, uint32_t xt) {
@@ -864,18 +836,19 @@ LRESULT AppWindow::handle(UINT message, WPARAM wp, LPARAM lp)
             SetForegroundWindow(window_);
             focus_active_view();
         };
-        swcb.on_change = [this](const VmOptions& updated) {
-            const bool font_changed = updated.font_size != options_.font_size;
-            options_ = updated;
-            write_settings(directory_, options_);
-            if (font_changed && terminal_) terminal_->set_font_size(options_.font_size);
+        swcb.on_change = [this](const AppConfig& updated) {
+            const bool font_changed = updated.font_size != config_.font_size;
+            config_ = updated;
+            write_config(directory_, config_);
+            if (font_changed && terminal_) terminal_->set_font_size(config_.font_size);
             refresh_views();
         };
-        swcb.on_open_config = [this] { open_path(directory_ + L"\\kapsel.yml"); };
-        swcb.on_open_folder = [this] { open_path(directory_); };
+        swcb.on_open_data_folder = [this] { open_path(directory_ + L"\\data"); };
         swcb.on_open_logs_folder = [this] { open_path(session_->log_folder()); };
         swcb.on_start_iso = [this] { start_vm(true); };
-        settings_win_ = std::make_unique<SettingsWindow>(window_, dpi_, session_->log_folder(), std::move(swcb));
+        swcb.on_reset_disk = [this] { reset_working_disk(); };
+        settings_win_ = std::make_unique<SettingsWindow>(window_, dpi_, directory_,
+                                                         session_->log_folder(), std::move(swcb));
 
         SetWindowPos(window_, nullptr, 0, 0, 0, 0,
                      SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -884,38 +857,36 @@ LRESULT AppWindow::handle(UINT message, WPARAM wp, LPARAM lp)
     }
 
     case WM_NCCALCSIZE:
-        return 0;
-
-    case WM_NCLBUTTONDBLCLK:
-        if (wp == HTCAPTION) {
-            ShowWindow(window_, IsZoomed(window_) ? SW_RESTORE : SW_MAXIMIZE);
+        if (wp == TRUE) {
+            auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lp);
+            const LONG orig_top = params->rgrc[0].top;
+            const LRESULT def = DefWindowProcW(window_, message, wp, lp);
+            if (def != 0) return def;
+            params->rgrc[0].top = orig_top;
+            if (IsZoomed(window_)) {
+                const int fy = frame_metric(SM_CYFRAME, dpi_) + frame_metric(SM_CXPADDEDBORDER, dpi_);
+                params->rgrc[0].top += fy;
+            }
             return 0;
         }
-        break;
+        return 0;
 
     case WM_NCHITTEST: {
+        // Delegate left/right/bottom/corner sizing frames natively to Windows DWM!
+        const LRESULT def_hit = DefWindowProcW(window_, message, wp, lp);
+        if (def_hit != HTCLIENT) return def_hit;
+
         POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-        RECT wr{};
-        GetWindowRect(window_, &wr);
-        const int border = px(6);
-        if (!IsZoomed(window_)) {
-            const bool top    = pt.y < wr.top + border;
-            const bool bottom = pt.y >= wr.bottom - border;
-            const bool left   = pt.x < wr.left + border;
-            const bool right  = pt.x >= wr.right - border;
-            if (top && left) return HTTOPLEFT;
-            if (top && right) return HTTOPRIGHT;
-            if (bottom && left) return HTBOTTOMLEFT;
-            if (bottom && right) return HTBOTTOMRIGHT;
-            if (top) return HTTOP;
-            if (bottom) return HTBOTTOM;
-            if (left) return HTLEFT;
-            if (right) return HTRIGHT;
+        ScreenToClient(window_, &pt);
+        RECT rc{};
+        GetClientRect(window_, &rc);
+        if (!IsZoomed(window_) && pt.y >= 0 && pt.y < px(5)) {
+            if (pt.x < px(10)) return HTTOPLEFT;
+            if (pt.x >= rc.right - px(10)) return HTTOPRIGHT;
+            return HTTOP;
         }
-        POINT client_pt = pt;
-        ScreenToClient(window_, &client_pt);
-        if (client_pt.y >= 0 && client_pt.y < title_bar_height()) {
-            const ChromeHit hit = hit_test_chrome(client_pt);
+        if (pt.y >= 0 && pt.y < title_bar_height()) {
+            const ChromeHit hit = hit_test_chrome(pt);
             return hit != HitNone ? HTCLIENT : HTCAPTION;
         }
         return HTCLIENT;
@@ -937,17 +908,6 @@ LRESULT AppWindow::handle(UINT message, WPARAM wp, LPARAM lp)
         auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
         mmi->ptMinTrackSize.x = px(600);
         mmi->ptMinTrackSize.y = px(400);
-        if (window_) {
-            HMONITOR mon = MonitorFromWindow(window_, MONITOR_DEFAULTTONEAREST);
-            MONITORINFO mi{};
-            mi.cbSize = sizeof(mi);
-            if (mon && GetMonitorInfoW(mon, &mi)) {
-                mmi->ptMaxPosition.x = mi.rcWork.left - mi.rcMonitor.left;
-                mmi->ptMaxPosition.y = mi.rcWork.top - mi.rcMonitor.top;
-                mmi->ptMaxSize.x = mi.rcWork.right - mi.rcWork.left;
-                mmi->ptMaxSize.y = mi.rcWork.bottom - mi.rcWork.top;
-            }
-        }
         return 0;
     }
 
@@ -1061,7 +1021,7 @@ LRESULT AppWindow::handle(UINT message, WPARAM wp, LPARAM lp)
         std::unique_ptr<std::wstring> msg(reinterpret_cast<std::wstring*>(lp));
         if (msg) {
             notice_banner_ = *msg;
-            reload_config();
+            config_ = read_config(directory_);
             refresh_views();
         }
         return 0;

@@ -1,8 +1,7 @@
 #pragma once
 
+#include "app/config.h"
 #include "app/theme.h"
-#include "virtualization/boot_config.h"
-#include "virtualization/vm_session.h"
 
 #include <windows.h>
 #include <functional>
@@ -28,7 +27,7 @@ public:
 
     HWND handle() const { return window_; }
     void set_dpi(unsigned dpi);
-    void update(const std::wstring& directory, const BootConfig& config, const VmOptions& options,
+    void update(const std::wstring& directory, const AppConfig& config,
                 bool recovery_available, const std::wstring& error_text);
 
 private:
@@ -53,8 +52,7 @@ private:
     HFONT font_link_{};
 
     std::wstring directory_;
-    BootConfig config_;
-    VmOptions options_;
+    AppConfig config_;
     bool recovery_available_ = false;
     std::wstring error_text_;
 

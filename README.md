@@ -1,6 +1,6 @@
 # Kapsel
 
-Windows x64 便携虚拟机。解压后双击 `Kapsel.exe`，随包提供的 `kapsel.yml` 会直接在统一原生暗色终端窗口中启动 Debian 13，离线进入 `root@debian`。
+Windows x64 便携虚拟机。解压后直接双击 `Kapsel.exe`，无需任何外挂配置文件，即可在统一原生暗色终端窗口中离线启动内置 Debian 13（`root@debian`）。
 
 [下载 Windows x64 便携包](https://github.com/chaeoi/kapsel/releases/latest)
 
@@ -10,46 +10,29 @@ Windows x64 便携虚拟机。解压后双击 `Kapsel.exe`，随包提供的 `ka
 
 | 操作 | 用法 |
 | --- | --- |
-| 启动 | 双击 `Kapsel.exe` 直接进入会话。再次双击会唤起当前窗口。 |
-| 终端交互 | 内置 `libvterm` 原生终端，支持 UTF-8 / 中文、256 色与真彩色、5000 行回滚、鼠标框选 / 双击选词、`Ctrl+Shift+C` / `Ctrl+Shift+V`（及右键暗色菜单）复制粘贴。 |
-| 调整终端 | 拖动窗口边缘会自动同步 VirtIO 控制台 `hvc0` 行列，并在角落短暂显示当前行列与字号。支持 `Ctrl+=`、`Ctrl+-`、`Ctrl+0` 与 `Ctrl+滚轮` 缩放字号。 |
-| 简洁顶栏与设置 | 顶部极简标题栏仅展示图标、虚拟机名称、实时状态点以及电源控制（关机 / 重启 / 强制关闭）与设置入口（`Ctrl+,`）。硬件参数、终端字号、调试日志、日志查看器与 `kapsel.yml` 入口统一收纳在同源暗色独立设置窗口中。 |
+| 启动 | 双击 `Kapsel.exe` 直接进入会话，首次启动自动从 `images/debian.qcow2` 初始化工作磁盘 `data/system.qcow2`。再次双击会唤起当前窗口。 |
+| 终端交互 | 内置 `libvterm` 原生终端，支持 UTF-8 / 中文、256 色与真彩色、5000 行回滚、鼠标拖拽选区 / 双击选词 / 三击选行、`Ctrl+Shift+C` / `Ctrl+Shift+V`（及暗色右键菜单）复制粘贴。 |
+| 缩放与自动重排 | 拖动窗口边缘或按 `Ctrl+=`、`Ctrl+-`、`Ctrl+0` / `Ctrl+滚轮` 缩放字号时，已输出内容与历史回滚会自动重排，并同步更新 VirtIO 控制台 `hvc0` 行列（角落短暂显示当前尺寸）。 |
+| 电源与设置 | 顶部极简标题栏提供电源菜单（优雅关机 / 重启 / 强制关闭）与设置入口（`Ctrl+,`）。虚拟机名称、显示模式、磁盘/ISO 选择、系统重置、CPU/内存/WHPX 加速、终端字号与运行日志全部集中在自绘暗色设置窗内完成，配置自动保存在 `data/config.ini`。 |
 | 关机 | 在终端内运行 `poweroff`、点击标题栏电源菜单中的「优雅关机」，或直接关闭主窗口。客户机超过 10 秒仍未退出时，窗口顶部会显示非阻塞提示条，可继续等待或强制关闭。 |
 
-默认使用 1 个虚拟 CPU、512 MiB 内存和用户态 NAT。随包提供的 Debian 磁盘容量为 4 GiB。在窗口内「设置」面板可调整 CPU 数、内存、终端字号、调试日志，或选择优先使用 WHPX（WHPX 初始化失败时 QEMU 自动回退到 TCG）。 [WHPX 文档](https://www.qemu.org/docs/master/system/whpx.html)
+默认使用 1 个虚拟 CPU、512 MiB 内存和用户态 NAT。随包提供的 Debian 磁盘容量为 4 GiB。在设置窗「虚拟硬件」中可调整 CPU 数、内存，或开启优先使用 WHPX（不可用时 QEMU 自动回退到 TCG）。 [WHPX 文档](https://www.qemu.org/docs/master/system/whpx.html)
 
-### 启动配置
+### 镜像、图形屏与 ISO 安装
 
-在与 `Kapsel.exe` 同级的 `kapsel.yml` 中指定镜像。相对路径从便携包目录解析。
+在设置窗「虚拟机」页面可直接完成全部镜像管理，无需手动编辑任何文本配置：
 
-```yaml
-name: Debian 13
-disk: data/system.qcow2
-seed: images/debian.qcow2
-display: terminal
-```
-
-1. 填写了 `disk` 就启动该 QCOW2 磁盘。首次启动时，如果该盘还没有创建，会复制配置里的 `seed`。关机后可以复制工作磁盘备份。
-2. 同时填写 `disk` 和 `iso` 时，磁盘优先。磁盘无法打开或 BIOS 找不到可启动系统时，总览页会显示错误详情；若 ISO 存在，可直接点击「从 ISO 恢复安装」。
-3. 要直接全新安装，只填写 `iso`。安装使用 `data/` 下新建的 QCOW2，大小由 `disk_gib` 设置，默认 16 GiB。安装器重启、BIOS 第一次从新盘启动时，Kapsel 会自动把新盘写入 `disk`，保留 ISO 作为恢复入口。
-
-```yaml
-name: Debian
-iso: images/debian-installer.iso
-disk_gib: 16
-```
-
-安装镜像须能通过 x86-64 BIOS 启动，目标系统须支持 VirtIO 磁盘。`display: terminal` 使用 VirtIO 控制台 `hvc0` 与内置原生终端渲染；`display: screen` 与 ISO 安装模式通过内置本地回环 RFB/VNC 客户端在同一窗口内直接显示图形画面，无需额外的 QEMU 窗口。
-
-`settings.ini` 保存虚拟硬件、加速、终端字号和日志设置。
+1. **切换磁盘或重置系统**：通过文件选择器指定任意 QCOW2 工作磁盘；停机状态下可一键「重置系统」，下次启动将从内置 Debian 镜像重新初始化。
+2. **终端 / 图形屏模式**：内置 Debian 使用 `终端 (hvc0)`；安装其他 Linux / 图形系统时可切换为 `图形屏 (VGA)`，通过内置本地回环 RFB/VNC 客户端在同一窗口内直接显示，顶栏自动提供 `Ctrl+Alt+Del`。
+3. **ISO 全新安装或恢复**：选择安装 ISO 并设定新盘容量（默认 16 GiB），点击「从 ISO 安装启动」即在 `data/` 下新建 QCOW2 磁盘并引导安装器；安装器重启、BIOS 首次从新盘启动后，Kapsel 会自动将新盘保存为当前工作磁盘。
 
 ### 日志
 
-`data/logs/kapsel.log` 记录带 UTC 时间的会话事件，达到 1 MiB 后在下次启动时轮换。`data/logs/qemu.log` 保存 QEMU 输出，两者各保留一份上一版日志。`data/logs/firmware.log` 记录当次 BIOS 的启动结果。点击标题栏日志图标即可在窗口内直接按级别高亮浏览。
+`data/logs/kapsel.log` 记录带 UTC 时间的会话事件，达到 1 MiB 后在下次启动时轮换；`data/logs/qemu.log` 保存 QEMU 输出；`data/logs/firmware.log` 记录当次 BIOS 启动结果。所有日志均可直接在设置窗「运行日志」中按级别着色浏览、刷新或一键复制。
 
 | 级别 | 记录内容 |
 | --- | --- |
-| `INFO` | 启动、磁盘准备、关机请求和正常退出 |
+| `INFO` | 启动、磁盘准备、关机/重启请求和正常退出 |
 | `WARN` | 关机超时、请求失败和手动强制关闭 |
 | `ERROR` | 启动、控制连接和进程异常，附错误码 |
 | `DEBUG` | 虚拟硬件和请求的加速模式等排障信息，可在设置中启用 |
@@ -73,9 +56,9 @@ python3 tools/package.py --qemu-runtime "$build_root/runtime" \
 
 | 路径 | 职责 |
 | --- | --- |
-| `src/app/` | 统一暗色主窗口、极简标题栏、GDI+ 抗锯齿主题与设置持久化 |
-| `src/views/` | 原生 `libvterm` 终端、内置 RFB 图形屏、空状态/恢复页与同源暗色独立设置/日志窗口 |
-| `src/virtualization/` | YAML 配置、QEMU 无头进程、命名管道终端/QMP、回环 VNC 与关机状态机 |
+| `src/app/` | 统一暗色主窗口、极简标题栏、GDI+ 抗锯齿主题与统一内置配置 |
+| `src/views/` | 支持自动重排的原生 `libvterm` 终端、内置 RFB 图形屏、空状态页与自绘暗色设置/日志窗 |
+| `src/virtualization/` | QEMU 无头进程、命名管道终端/QMP、回环 VNC 与关机状态机 |
 | `src/diagnostics/` | 日志格式、级别和轮换 |
 | `images/debian/` | Debian 软件包和启动配置 |
 | `third_party/qemu/` | QEMU 版本锁、精简设备清单与后端补丁 |

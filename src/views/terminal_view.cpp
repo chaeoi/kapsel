@@ -51,6 +51,77 @@ constexpr MenuEntry context_items[] = {
     {L"重置字号", L"Ctrl+0",       false},
 };
 
+void append_utf8(std::string& out, uint32_t cp)
+{
+    if (cp <= 0x7F) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FF) {
+        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0xFFFF) {
+        out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0x10FFFF) {
+        out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+}
+
+bool cell_is_blank(const VTermScreenCell& c)
+{
+    if (c.chars[0] == UINT32_MAX) return false;
+    if (c.chars[0] && c.chars[0] != ' ') return false;
+    if (c.attrs.reverse || c.attrs.underline || c.attrs.strike) return false;
+    return VTERM_COLOR_IS_DEFAULT_BG(&c.bg);
+}
+
+bool same_style(const VTermScreenCell& a, const VTermScreenCell& b)
+{
+    return a.attrs.bold == b.attrs.bold &&
+           a.attrs.italic == b.attrs.italic &&
+           a.attrs.underline == b.attrs.underline &&
+           a.attrs.reverse == b.attrs.reverse &&
+           a.attrs.strike == b.attrs.strike &&
+           a.attrs.conceal == b.attrs.conceal &&
+           vterm_color_is_equal(&a.fg, &b.fg) &&
+           vterm_color_is_equal(&a.bg, &b.bg);
+}
+
+void emit_sgr(std::string& out, VTermScreen* screen, const VTermScreenCell& c)
+{
+    out += "\x1b[0";
+    if (c.attrs.bold) out += ";1";
+    if (c.attrs.italic) out += ";3";
+    if (c.attrs.underline) out += ";4";
+    if (c.attrs.reverse) out += ";7";
+    if (c.attrs.conceal) out += ";8";
+    if (c.attrs.strike) out += ";9";
+    if (!VTERM_COLOR_IS_DEFAULT_FG(&c.fg)) {
+        if (VTERM_COLOR_IS_INDEXED(&c.fg)) {
+            out += ";38;5;" + std::to_string(c.fg.indexed.idx);
+        } else {
+            VTermColor rgb = c.fg;
+            vterm_screen_convert_color_to_rgb(screen, &rgb);
+            out += ";38;2;" + std::to_string(rgb.rgb.red) + ";" +
+                   std::to_string(rgb.rgb.green) + ";" + std::to_string(rgb.rgb.blue);
+        }
+    }
+    if (!VTERM_COLOR_IS_DEFAULT_BG(&c.bg)) {
+        if (VTERM_COLOR_IS_INDEXED(&c.bg)) {
+            out += ";48;5;" + std::to_string(c.bg.indexed.idx);
+        } else {
+            VTermColor rgb = c.bg;
+            vterm_screen_convert_color_to_rgb(screen, &rgb);
+            out += ";48;2;" + std::to_string(rgb.rgb.red) + ";" +
+                   std::to_string(rgb.rgb.green) + ";" + std::to_string(rgb.rgb.blue);
+        }
+    }
+    out.push_back('m');
+}
+
 void append_utf16(std::wstring& out, uint32_t cp)
 {
     if (cp <= 0xFFFF) {
@@ -268,6 +339,202 @@ void TerminalView::append(const char* bytes, size_t length)
     vterm_screen_flush_damage(screen_);
 }
 
+void TerminalView::reflow_terminal(int new_rows, int new_cols)
+{
+    if (!terminal_ || !screen_) return;
+    VTermState* st = vterm_obtain_state(terminal_);
+
+    // 1. Collect existing history + active screen rows up to max(cursor_.row, last non-blank row)
+    int last_screen_row = cursor_.row;
+    for (int r = rows_ - 1; r > last_screen_row; --r) {
+        bool non_blank = false;
+        for (int c = 0; c < cols_; ++c) {
+            VTermScreenCell cell{};
+            vterm_screen_get_cell(screen_, {r, c}, &cell);
+            if (!cell_is_blank(cell)) { non_blank = true; break; }
+        }
+        if (non_blank) { last_screen_row = r; break; }
+    }
+    last_screen_row = std::clamp(last_screen_row, 0, rows_ - 1);
+
+    struct RawRow {
+        std::vector<VTermScreenCell> cells;
+        bool continuation = false;
+    };
+    std::vector<RawRow> raw;
+    raw.reserve(history_.size() + static_cast<size_t>(last_screen_row + 1));
+
+    for (size_t i = 0; i < history_.size(); ++i) {
+        const bool cont = (i > 0) && history_[i - 1].wrapped;
+        raw.push_back({history_[i].cells, cont});
+    }
+    const int hist_count = static_cast<int>(history_.size());
+    for (int r = 0; r <= last_screen_row; ++r) {
+        RawRow rr{};
+        rr.cells.resize(static_cast<size_t>(cols_));
+        for (int c = 0; c < cols_; ++c)
+            vterm_screen_get_cell(screen_, {r, c}, &rr.cells[static_cast<size_t>(c)]);
+        const auto* info = vterm_state_get_lineinfo(st, r);
+        if (r == 0) {
+            rr.continuation = (info && info->continuation) || (!history_.empty() && history_.back().wrapped);
+        } else {
+            rr.continuation = (info && info->continuation);
+        }
+        raw.push_back(std::move(rr));
+    }
+
+    const int abs_cur_row = hist_count + std::clamp(cursor_.row, 0, last_screen_row);
+    const int abs_cur_col = std::clamp(cursor_.col, 0, cols_);
+
+    // 2. Join soft-wrapped continuation rows into logical lines, tracking cursor position
+    struct LogicalLine {
+        std::vector<VTermScreenCell> cells;
+    };
+    std::vector<LogicalLine> logical;
+    int cur_ll = 0;
+    int cur_lc = 0;
+
+    for (int i = 0; i < static_cast<int>(raw.size()); ++i) {
+        if (i == 0 || !raw[static_cast<size_t>(i)].continuation) {
+            logical.emplace_back();
+        }
+        auto& line = logical.back().cells;
+        const int base = static_cast<int>(line.size());
+        if (i == abs_cur_row) {
+            cur_ll = static_cast<int>(logical.size()) - 1;
+            cur_lc = base + abs_cur_col;
+        }
+        const auto& src = raw[static_cast<size_t>(i)].cells;
+        line.insert(line.end(), src.begin(), src.end());
+    }
+
+    // Trim trailing blank cells on each logical line (preserving up to cursor on cursor's line)
+    for (int li = 0; li < static_cast<int>(logical.size()); ++li) {
+        auto& cells = logical[static_cast<size_t>(li)].cells;
+        const int min_len = (li == cur_ll) ? cur_lc : 0;
+        while (static_cast<int>(cells.size()) > min_len && cell_is_blank(cells.back()))
+            cells.pop_back();
+    }
+
+    // 3. Re-wrap every logical line into new_cols visual rows
+    std::vector<HistoryRow> wrapped_rows;
+    int new_cur_row = 0;
+    int new_cur_col = 0;
+
+    for (int li = 0; li < static_cast<int>(logical.size()); ++li) {
+        const auto& cells = logical[static_cast<size_t>(li)].cells;
+        HistoryRow cur_row{};
+        int col = 0;
+        bool cur_placed = false;
+
+        for (int ci = 0; ci < static_cast<int>(cells.size()); ++ci) {
+            const auto& cell = cells[static_cast<size_t>(ci)];
+            if (cell.chars[0] == UINT32_MAX) continue;
+            const int w = std::clamp(static_cast<int>(cell.width), 1, 2);
+            if (col + w > new_cols && col > 0) {
+                cur_row.wrapped = true;
+                wrapped_rows.push_back(std::move(cur_row));
+                cur_row = HistoryRow{};
+                col = 0;
+            }
+            if (li == cur_ll && !cur_placed && ci >= cur_lc) {
+                new_cur_row = static_cast<int>(wrapped_rows.size());
+                new_cur_col = col;
+                cur_placed = true;
+            }
+            cur_row.cells.push_back(cell);
+            ++col;
+            if (w == 2) {
+                VTermScreenCell trail{};
+                trail.chars[0] = UINT32_MAX;
+                cur_row.cells.push_back(trail);
+                ++col;
+            }
+        }
+        if (li == cur_ll && !cur_placed) {
+            if (col >= new_cols) {
+                cur_row.wrapped = true;
+                wrapped_rows.push_back(std::move(cur_row));
+                cur_row = HistoryRow{};
+                col = 0;
+            }
+            new_cur_row = static_cast<int>(wrapped_rows.size());
+            new_cur_col = std::clamp(col, 0, new_cols - 1);
+        }
+        cur_row.wrapped = false;
+        wrapped_rows.push_back(std::move(cur_row));
+    }
+
+    if (wrapped_rows.empty()) wrapped_rows.emplace_back();
+
+    // 4. Split into scrollback history + visible screen rows
+    const int total = static_cast<int>(wrapped_rows.size());
+    int split = std::max(0, total - new_rows);
+    if (new_cur_row < split) split = new_cur_row;
+    const int vis_count = std::min(new_rows, total - split);
+
+    history_.clear();
+    const int hist_start = std::max(0, split - static_cast<int>(history_limit));
+    for (int i = hist_start; i < split; ++i)
+        history_.push_back(std::move(wrapped_rows[static_cast<size_t>(i)]));
+
+    // 5. Resize libvterm and replay visible rows preserving colors, attributes & continuation flags
+    reflowing_ = true;
+    cols_ = new_cols;
+    rows_ = new_rows;
+    vterm_set_size(terminal_, rows_, cols_);
+
+    std::string replay = "\x1b[0m\x1b[2J\x1b[H";
+    VTermScreenCell prev_style{};
+    vterm_color_rgb(&prev_style.fg, 0, 0, 0);
+    prev_style.fg.type = VTERM_COLOR_DEFAULT_FG;
+    prev_style.bg.type = VTERM_COLOR_DEFAULT_BG;
+    bool style_active = false;
+
+    for (int vr = 0; vr < vis_count; ++vr) {
+        const auto& row = wrapped_rows[static_cast<size_t>(split + vr)];
+        int written_cols = 0;
+        for (const auto& cell : row.cells) {
+            if (cell.chars[0] == UINT32_MAX) continue;
+            if (!style_active || !same_style(prev_style, cell)) {
+                emit_sgr(replay, screen_, cell);
+                prev_style = cell;
+                style_active = true;
+            }
+            if (!cell.chars[0]) {
+                replay.push_back(' ');
+            } else {
+                for (uint32_t cp : cell.chars) {
+                    if (!cp || cp == UINT32_MAX) break;
+                    if (cp < 0x20) replay.push_back(' ');
+                    else append_utf8(replay, cp);
+                }
+            }
+            written_cols += std::clamp(static_cast<int>(cell.width), 1, 2);
+        }
+        if (vr + 1 < vis_count) {
+            if (row.wrapped) {
+                // Pad to full new_cols so libvterm naturally auto-wraps and sets continuation=1!
+                if (written_cols < new_cols) {
+                    if (style_active) { replay += "\x1b[0m"; style_active = false; }
+                    replay.append(static_cast<size_t>(new_cols - written_cols), ' ');
+                }
+            } else {
+                if (style_active) { replay += "\x1b[0m"; style_active = false; }
+                replay += "\r\n";
+            }
+        }
+    }
+
+    const int cur_sr = std::clamp(new_cur_row - split, 0, new_rows - 1);
+    const int cur_sc = std::clamp(new_cur_col, 0, new_cols - 1);
+    replay += "\x1b[0m\x1b[" + std::to_string(cur_sr + 1) + ";" + std::to_string(cur_sc + 1) + "H";
+    vterm_input_write(terminal_, replay.data(), replay.size());
+    vterm_screen_flush_damage(screen_);
+    cursor_ = {cur_sr, cur_sc};
+    reflowing_ = false;
+}
+
 void TerminalView::update_grid_size()
 {
     RECT rc{};
@@ -280,12 +547,16 @@ void TerminalView::update_grid_size()
     const int new_rows = std::clamp(avail_h / cell_h_, 6, 120);
     if (new_cols == cols_ && new_rows == rows_) return;
 
-    cols_ = new_cols;
-    rows_ = new_rows;
     has_sel_ = false;
-    if (terminal_) {
-        vterm_set_size(terminal_, rows_, cols_);
-        vterm_screen_flush_damage(screen_);
+    if (terminal_ && screen_ && received_data_ && !alt_screen_) {
+        reflow_terminal(new_rows, new_cols);
+    } else {
+        cols_ = new_cols;
+        rows_ = new_rows;
+        if (terminal_) {
+            vterm_set_size(terminal_, rows_, cols_);
+            vterm_screen_flush_damage(screen_);
+        }
     }
     scroll_ = std::clamp(scroll_, 0, static_cast<int>(history_.size()));
     if (initialized_grid_ && received_data_) {
@@ -368,6 +639,7 @@ int TerminalView::cb_settermprop(VTermProp prop, VTermValue* val, void* ctx)
 int TerminalView::cb_sb_pushline(int cols, const VTermScreenCell* cells, void* ctx)
 {
     auto& self = *static_cast<TerminalView*>(ctx);
+    if (self.reflowing_) return 1;
     if (self.history_.size() >= history_limit) {
         self.history_.pop_front();
         if (self.has_sel_) {
@@ -375,7 +647,13 @@ int TerminalView::cb_sb_pushline(int cols, const VTermScreenCell* cells, void* c
             self.sel_end_.line = std::max(0, self.sel_end_.line - 1);
         }
     }
-    self.history_.emplace_back(cells, cells + cols);
+    HistoryRow row{};
+    row.cells.assign(cells, cells + cols);
+    if (self.terminal_) {
+        const auto* info = vterm_state_get_lineinfo(vterm_obtain_state(self.terminal_), 0);
+        row.wrapped = info && info->continuation != 0 && !row.cells.empty() && !cell_is_blank(row.cells.back());
+    }
+    self.history_.push_back(std::move(row));
     if (self.scroll_ > 0)
         self.scroll_ = std::min(self.scroll_ + 1, static_cast<int>(self.history_.size()));
     return 1;
@@ -384,10 +662,10 @@ int TerminalView::cb_sb_pushline(int cols, const VTermScreenCell* cells, void* c
 int TerminalView::cb_sb_popline(int cols, VTermScreenCell* cells, void* ctx)
 {
     auto& self = *static_cast<TerminalView*>(ctx);
-    if (self.history_.empty()) return 0;
-    const auto& line = self.history_.back();
+    if (self.reflowing_ || self.history_.empty()) return 0;
+    const auto& line = self.history_.back().cells;
     for (int c = 0; c < cols; ++c) {
-        cells[c] = c < static_cast<int>(line.size()) ? line[c] : VTermScreenCell{};
+        cells[c] = c < static_cast<int>(line.size()) ? line[static_cast<size_t>(c)] : VTermScreenCell{};
     }
     self.history_.pop_back();
     self.scroll_ = std::min(self.scroll_, static_cast<int>(self.history_.size()));
@@ -407,7 +685,7 @@ VTermScreenCell TerminalView::cell_at(int view_row, int col) const
     if (source < 0) {
         const int idx = static_cast<int>(history_.size()) + source;
         if (idx >= 0 && idx < static_cast<int>(history_.size())) {
-            const auto& line = history_[static_cast<size_t>(idx)];
+            const auto& line = history_[static_cast<size_t>(idx)].cells;
             if (col >= 0 && col < static_cast<int>(line.size()))
                 cell = line[static_cast<size_t>(col)];
         }
@@ -517,7 +795,7 @@ void TerminalView::copy_selection()
         for (int col = c0; col < c1; ++col) {
             VTermScreenCell cell{};
             if (abs_line < hist_n) {
-                const auto& line = history_[static_cast<size_t>(abs_line)];
+                const auto& line = history_[static_cast<size_t>(abs_line)].cells;
                 if (col < static_cast<int>(line.size())) cell = line[static_cast<size_t>(col)];
             } else if (screen_) {
                 const int sr = abs_line - hist_n;

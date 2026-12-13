@@ -1,12 +1,11 @@
 #pragma once
 
-#include "app/settings.h"
+#include "app/config.h"
 #include "app/theme.h"
 #include "views/empty_view.h"
 #include "views/screen_view.h"
 #include "views/settings_window.h"
 #include "views/terminal_view.h"
-#include "virtualization/boot_config.h"
 #include "virtualization/vm_session.h"
 
 #include <windows.h>
@@ -44,11 +43,10 @@ private:
     int title_bar_height() const { return px(38); }
     int banner_height() const { return has_banner() ? px(38) : 0; }
     bool has_banner() const;
-    bool iso_available() const;
 
-    void reload_config();
     void start_vm(bool recover = false);
     void request_shutdown(bool force);
+    void reset_working_disk();
     void show_power_menu();
     void close_power_menu();
     void execute_power_item(int index);
@@ -66,9 +64,7 @@ private:
     void refresh_views();
 
     std::wstring directory_;
-    BootConfig config_;
-    std::wstring config_error_;
-    VmOptions options_;
+    AppConfig config_;
     unsigned dpi_ = 96;
 
     HWND window_{};
@@ -77,7 +73,6 @@ private:
     HICON title_icon_{};
     HFONT font_title_{};
     HFONT font_sub_{};
-    HFONT font_btn_{};
     HFONT font_banner_{};
 
     std::unique_ptr<VmSession> session_;

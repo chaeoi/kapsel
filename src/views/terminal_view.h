@@ -46,6 +46,11 @@ private:
         int col = 0;
     };
 
+    struct HistoryRow {
+        std::vector<VTermScreenCell> cells;
+        bool wrapped = false;
+    };
+
     static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp);
     static LRESULT CALLBACK menu_proc(HWND window, UINT message, WPARAM wp, LPARAM lp);
     LRESULT handle(UINT message, WPARAM wp, LPARAM lp);
@@ -59,6 +64,7 @@ private:
 
     void rebuild_fonts();
     void update_grid_size();
+    void reflow_terminal(int new_rows, int new_cols);
     void invalidate_cell(VTermPos pos);
     void paint();
     void paint_row(HDC dc, int view_row, int min_x, int max_x);
@@ -99,9 +105,10 @@ private:
     int rows_ = 24;
     VTerm* terminal_{};
     VTermScreen* screen_{};
-    std::deque<std::vector<VTermScreenCell>> history_;
+    std::deque<HistoryRow> history_;
     int scroll_ = 0;
     bool alt_screen_ = false;
+    bool reflowing_ = false;
     bool received_data_ = false;
     std::wstring placeholder_;
 

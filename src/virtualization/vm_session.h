@@ -1,5 +1,6 @@
 #pragma once
 
+#include "app/config.h"
 #include "vnc_client.h"
 
 #include <windows.h>
@@ -9,14 +10,6 @@
 #include <vector>
 
 enum class VmState { Preparing, Starting, Running, Stopping, StopTimeout, Stopped };
-
-struct VmOptions {
-    unsigned cpus = 1;
-    unsigned memory_mib = 512;
-    bool whpx = false;
-    bool debug = false;
-    unsigned font_size = 11;
-};
 
 inline constexpr UINT VM_STATE_MESSAGE = WM_APP + 1;
 inline constexpr UINT VM_CONSOLE_OUTPUT = WM_APP + 2;
@@ -29,7 +22,7 @@ public:
     VmSession(HWND window, const std::wstring& directory);
     ~VmSession();
 
-    bool start(VmOptions options, uint16_t cols, uint16_t rows, bool recover = false);
+    bool start(AppConfig config, uint16_t cols, uint16_t rows, bool recover = false);
     void shutdown(bool force);
     void reset_vm();
     void send_console_input(const char* bytes, size_t length);
@@ -77,7 +70,7 @@ private:
     std::atomic<bool> cad_pending_{false};
     std::atomic<bool> reset_pending_{false};
 
-    VmOptions options_;
+    AppConfig config_;
     bool recover_ = false;
     HANDLE thread_ = nullptr;
     HANDLE command_ = nullptr;

@@ -99,9 +99,10 @@ function Wait-For([scriptblock]$Condition, [string]$Failure) {
 }
 
 $program = Join-Path $Root 'Kapsel.exe'
-$config = Join-Path $Root 'kapsel.yml'
-if (-not (Test-Path $config)) { throw 'Default YAML configuration is missing.' }
-Add-Content -Path $config -Value 'iso: images/unused-installer.iso'
+if (Test-Path (Join-Path $Root 'kapsel.yml')) {
+    throw 'Unexpected external kapsel.yml found in portable package root.'
+}
+
 $app = Start-Process -FilePath $program -WorkingDirectory $Root -PassThru
 $log = Join-Path $Root 'data/logs/kapsel.log'
 $qemuLog = Join-Path $Root 'data/logs/qemu.log'
@@ -123,7 +124,7 @@ try {
     } 'The VM did not complete startup.'
 
     if (-not (Test-Path (Join-Path $Root 'data/system.qcow2'))) { throw 'VM disk is missing.' }
-    if ((Get-Content -Raw $log) -notmatch 'Boot from disk:') { throw 'Disk did not take priority over ISO.' }
+    if ((Get-Content -Raw $log) -notmatch 'Boot from disk:') { throw 'Default disk boot did not run.' }
     if ($vm.MainWindowHandle -ne [IntPtr]::Zero) {
         throw 'QEMU opened a separate window instead of running headless inside Kapsel.'
     }
@@ -137,7 +138,7 @@ try {
         throw 'Main window was not visible after activating the existing session.'
     }
 
-    Write-Host 'Verified unified Kapsel window, headless QEMU backend, YAML disk priority, and single-instance activation.'
+    Write-Host 'Verified zero-config startup, unified Kapsel window, headless QEMU backend, and single-instance activation.'
 } finally {
     foreach ($path in @($log, $qemuLog)) {
         if (Test-Path $path) { Get-Content $path }

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "app/settings.h"
+#include "app/config.h"
 #include "app/theme.h"
 
 #include <windows.h>
@@ -10,18 +10,18 @@
 
 class SettingsWindow {
 public:
-    enum class Page { Hardware = 0, Terminal = 1, Logs = 2 };
+    enum class Page { Vm = 0, Hardware = 1, Terminal = 2, Logs = 3 };
 
     struct Callbacks {
         std::function<void()> on_closed;
-        std::function<void(const VmOptions&)> on_change;
-        std::function<void()> on_open_config;
-        std::function<void()> on_open_folder;
+        std::function<void(const AppConfig&)> on_change;
+        std::function<void()> on_open_data_folder;
         std::function<void()> on_open_logs_folder;
         std::function<void()> on_start_iso;
+        std::function<void()> on_reset_disk;
     };
 
-    SettingsWindow(HWND owner, unsigned dpi, std::wstring log_folder, Callbacks callbacks);
+    SettingsWindow(HWND owner, unsigned dpi, std::wstring directory, std::wstring log_folder, Callbacks callbacks);
     ~SettingsWindow();
 
     SettingsWindow(const SettingsWindow&) = delete;
@@ -32,16 +32,25 @@ public:
     HWND handle() const { return window_; }
     bool visible() const { return window_ && IsWindowVisible(window_); }
     void set_dpi(unsigned dpi);
-    void set_state(const VmOptions& options, bool vm_running, bool iso_available,
-                   const std::wstring& summary = {});
+    void set_state(const AppConfig& config, bool vm_running);
 
 private:
     enum Ctrl {
         None = 0,
         BtnClose,
+        NavVm,
         NavHardware,
         NavTerminal,
         NavLogs,
+        DispTerminal,
+        DispScreen,
+        PickDisk,
+        ResetDisk,
+        PickIso,
+        ClearIso,
+        GibMinus,
+        GibPlus,
+        StartIso,
         CpuMinus,
         CpuPlus,
         Mem512,
@@ -54,9 +63,7 @@ private:
         FontMinus,
         FontPlus,
         DebugToggle,
-        OpenConfig,
-        OpenFolder,
-        StartIso,
+        OpenDataDir,
         LogFile0,
         LogFile1,
         LogFile2,
@@ -74,28 +81,35 @@ private:
     LRESULT handle(UINT message, WPARAM wp, LPARAM lp);
     void rebuild_fonts();
     void center_over_owner();
+    void sync_name_edit();
+    void position_name_edit();
+    std::wstring browse_file(const wchar_t* filter, const wchar_t* title);
     void load_log_file();
     void copy_logs();
     void activate(Ctrl id);
     Ctrl hit_test(POINT pt) const;
     void paint();
+    void paint_vm(HDC dc, const RECT& pane);
     void paint_hardware(HDC dc, const RECT& pane);
     void paint_terminal(HDC dc, const RECT& pane);
     void paint_logs(HDC dc, const RECT& pane);
 
     HWND owner_{};
     HWND window_{};
+    HWND name_edit_{};
+    HBRUSH edit_brush_{};
+    bool updating_edit_ = false;
+    std::wstring directory_;
     std::wstring log_folder_;
     Callbacks callbacks_;
     unsigned dpi_ = 96;
     HostHardware host_;
-    VmOptions options_;
+    AppConfig config_;
     bool vm_running_ = false;
-    bool iso_available_ = false;
     bool saved_hint_ = false;
     bool copied_hint_ = false;
-    std::wstring summary_;
-    Page page_ = Page::Hardware;
+    bool confirm_reset_ = false;
+    Page page_ = Page::Vm;
 
     HFONT font_title_{};
     HFONT font_nav_{};

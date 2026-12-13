@@ -19,18 +19,10 @@ if(POLICY CMP0135)
     cmake_policy(SET CMP0135 NEW)
 endif()
 
-FetchContent_Declare(libyaml
-    URL https://codeload.github.com/yaml/libyaml/tar.gz/refs/tags/0.2.5
-    URL_HASH SHA256=fa240dbf262be053f3898006d502d514936c818e422afdcf33921c63bed9bf2e
-    SOURCE_SUBDIR _populate_only)
 FetchContent_Declare(libvterm
     URL https://www.leonerd.org.uk/code/libvterm/libvterm-0.3.3.tar.gz
     URL_HASH SHA256=09156f43dd2128bd347cbeebe50d9a571d32c64e0cf18d211197946aff7226e0)
-FetchContent_MakeAvailable(libyaml libvterm)
-
-set(BUILD_TESTING OFF CACHE BOOL "Build dependency tests")
-set(BUILD_SHARED_LIBS OFF)
-add_subdirectory("${libyaml_SOURCE_DIR}" "${libyaml_BINARY_DIR}" EXCLUDE_FROM_ALL)
+FetchContent_MakeAvailable(libvterm)
 
 add_library(vterm STATIC
     ${libvterm_SOURCE_DIR}/src/encoding.c
@@ -49,13 +41,12 @@ add_executable(Kapsel WIN32
     src/app/main.cpp
     src/app/app_window.cpp
     src/app/theme.cpp
-    src/app/settings.cpp
+    src/app/config.cpp
     src/views/empty_view.cpp
     src/views/settings_window.cpp
     src/views/terminal_view.cpp
     src/views/screen_view.cpp
     src/diagnostics/session_log.cpp
-    src/virtualization/boot_config.cpp
     src/virtualization/qmp_client.cpp
     src/virtualization/vnc_client.cpp
     src/virtualization/vm_session.cpp
@@ -64,7 +55,7 @@ target_compile_features(Kapsel PRIVATE cxx_std_17)
 target_compile_definitions(Kapsel PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX
     _WIN32_WINNT=0x0A00)
 target_include_directories(Kapsel PRIVATE src ${CMAKE_CURRENT_BINARY_DIR}/generated)
-target_link_libraries(Kapsel PRIVATE vterm yaml ws2_32 imm32 dwmapi comctl32 gdi32 gdiplus shell32 advapi32 bcrypt)
+target_link_libraries(Kapsel PRIVATE vterm ws2_32 imm32 comdlg32 dwmapi comctl32 gdi32 gdiplus shell32 advapi32 bcrypt)
 if(MINGW)
     target_compile_options(vterm PRIVATE -Wno-attributes)
     target_compile_options(Kapsel PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wpedantic>)
@@ -72,6 +63,4 @@ if(MINGW)
 endif()
 
 install(TARGETS Kapsel RUNTIME DESTINATION .)
-install(FILES packaging/kapsel.yml DESTINATION .)
-install(FILES "${libyaml_SOURCE_DIR}/License" DESTINATION runtime/licenses RENAME libyaml-LICENSE)
 install(FILES "${libvterm_SOURCE_DIR}/LICENSE" DESTINATION runtime/licenses RENAME libvterm-LICENSE)

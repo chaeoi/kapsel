@@ -1,5 +1,4 @@
 #include "vm_session.h"
-#include "boot_config.h"
 #include "qmp_client.h"
 #include "diagnostics/session_log.h"
 
@@ -149,22 +148,23 @@ private:
     bool booting_disk_ = false;
 };
 
-DWORD prepare_disk(const BootConfig& boot, const std::wstring& directory, const std::wstring& temporary_name,
+DWORD prepare_disk(const std::wstring& disk_path, const std::wstring& seed_path, unsigned disk_gib,
+                   const std::wstring& directory, const std::wstring& temporary_name,
                    HANDLE log, HANDLE input, HANDLE cancel, bool install)
 {
-    const auto parent = std::filesystem::path(boot.disk).parent_path();
+    const auto parent = std::filesystem::path(disk_path).parent_path();
     std::error_code error;
     std::filesystem::create_directories(parent, error);
     if (error) return static_cast<DWORD>(error.value());
     const auto temporary = (parent / temporary_name).native();
     DWORD result = ERROR_SUCCESS;
     if (!install) {
-        if (!CopyFileExW(boot.seed.c_str(), temporary.c_str(), copy_progress, cancel,
+        if (!CopyFileExW(seed_path.c_str(), temporary.c_str(), copy_progress, cancel,
                          nullptr, COPY_FILE_FAIL_IF_EXISTS))
             result = GetLastError();
     } else {
         Handle tool(run_process(directory, L"runtime\\qemu-img.exe",
-                    {L"create", L"-f", L"qcow2", temporary_name, std::to_wstring(boot.disk_gib) + L"G"},
+                    {L"create", L"-f", L"qcow2", temporary_name, std::to_wstring(disk_gib) + L"G"},
                     log, input, parent.c_str()));
         if (!tool.valid()) return GetLastError();
         const HANDLE waits[] = {tool, cancel};
@@ -179,7 +179,7 @@ DWORD prepare_disk(const BootConfig& boot, const std::wstring& directory, const 
             if (!GetExitCodeProcess(tool, &exit_code) || exit_code) result = ERROR_GEN_FAILURE;
         }
     }
-    if (result == ERROR_SUCCESS && !MoveFileW(temporary.c_str(), boot.disk.c_str()))
+    if (result == ERROR_SUCCESS && !MoveFileW(temporary.c_str(), disk_path.c_str()))
         result = GetLastError();
     if (result != ERROR_SUCCESS) DeleteFileW(temporary.c_str());
     return result;
@@ -318,7 +318,7 @@ bool VmSession::active() const
     return thread_ && WaitForSingleObject(thread_, 0) == WAIT_TIMEOUT;
 }
 
-bool VmSession::start(VmOptions options, uint16_t cols, uint16_t rows, bool recover)
+bool VmSession::start(AppConfig config, uint16_t cols, uint16_t rows, bool recover)
 {
     if (thread_) {
         // Avoid startup race right after VmState::Stopped was posted.
@@ -357,7 +357,7 @@ bool VmSession::start(VmOptions options, uint16_t cols, uint16_t rows, bool reco
     offer_iso_ = false;
     ReleaseSRWLockExclusive(&failure_lock_);
 
-    options_ = std::move(options);
+    config_ = std::move(config);
     recover_ = recover;
     thread_ = CreateThread(nullptr, 0, worker_entry, this, 0, nullptr);
     return thread_ != nullptr;
@@ -504,27 +504,30 @@ DWORD VmSession::worker()
         report_failure(L"无法锁定虚拟机目录。请检查是否已有会话在使用该目录。", GetLastError());
         return 0;
     }
-    SessionLog diagnostics(logs, options_.debug);
+    SessionLog diagnostics(logs, config_.debug);
     if (!diagnostics.available()) {
         report_failure(L"无法写入 data/logs/kapsel.log。", ERROR_ACCESS_DENIED);
         return 0;
     }
-    BootConfig boot;
+    std::wstring disk_path = resolve_media_path(directory_, config_.disk);
+    const std::wstring seed_path = resolve_media_path(directory_, config_.seed);
+    const std::wstring iso_path  = resolve_media_path(directory_, config_.iso);
     std::wstring error;
-    if (!read_boot_config(directory_, boot, error)) {
+    if (disk_path.empty() && iso_path.empty()) {
+        error = L"请在设置中选择工作磁盘或安装 ISO 镜像。";
         diagnostics.write(LogLevel::Error, utf8(error));
         report_failure(std::move(error), ERROR_INVALID_DATA);
         return 0;
     }
-    const bool install = recover_ || boot.disk.empty();
-    const bool terminal = !install && boot.terminal;
+    const bool install = recover_ || disk_path.empty();
+    const bool terminal = !install && config_.terminal;
     terminal_ = terminal;
     bool disk_problem = false;
-    diagnostics.write(LogLevel::Info, "Starting " + utf8(boot.name) +
+    diagnostics.write(LogLevel::Info, "Starting " + utf8(config_.name) +
                       (terminal ? " (terminal)" : " (screen)"));
-    diagnostics.write(LogLevel::Debug, "vCPUs=" + std::to_string(options_.cpus) +
-                      ", memory_mib=" + std::to_string(options_.memory_mib) +
-                      (options_.whpx ? ", acceleration=WHPX with TCG fallback" : ", acceleration=TCG"));
+    diagnostics.write(LogLevel::Debug, "vCPUs=" + std::to_string(config_.cpus) +
+                      ", memory_mib=" + std::to_string(config_.memory_mib) +
+                      (config_.whpx ? ", acceleration=WHPX with TCG fallback" : ", acceleration=TCG"));
 
     const auto execute = [&]() -> DWORD {
         const auto qemu_log = logs + L"\\qemu.log";
@@ -537,31 +540,32 @@ DWORD VmSession::worker()
                                  &inherit, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
         if (!input.valid()) return GetLastError();
 
-        if (install && !file_exists(boot.iso)) {
-            error = L"找不到 kapsel.yml 指定的安装镜像。\n" + boot.iso;
+        if (install && !file_exists(iso_path)) {
+            error = L"找不到指定的安装 ISO 镜像，请在设置中重新选择。\n" + iso_path;
             return ERROR_FILE_NOT_FOUND;
         }
         const std::wstring pipe = pipe_prefix();
         if (pipe.empty()) return ERROR_GEN_FAILURE;
-        if (install) boot.disk = next_install_disk_path(folder);
-        if (!file_exists(boot.disk)) {
-            if (!install && !file_exists(boot.seed)) {
+        if (install) disk_path = next_install_disk_path(folder);
+        if (!file_exists(disk_path)) {
+            if (!install && !file_exists(seed_path)) {
                 disk_problem = true;
-                error = L"找不到工作磁盘，也没有可用的初始镜像。请检查 kapsel.yml。\n" + boot.disk;
+                error = L"找不到工作磁盘，也没有可用的初始镜像。\n" + disk_path;
                 return ERROR_FILE_NOT_FOUND;
             }
             state(VmState::Preparing);
             diagnostics.write(LogLevel::Info, install ? "Creating the installation disk" : "Copying the seed disk");
-            const DWORD result = prepare_disk(boot, directory_, pipe + L".partial", log, input, abort_, install);
+            const DWORD result = prepare_disk(disk_path, seed_path, config_.disk_gib, directory_,
+                                              pipe + L".partial", log, input, abort_, install);
             if (result != ERROR_SUCCESS) {
                 disk_problem = !install;
-                error = L"无法准备工作磁盘。\n" + boot.disk;
+                error = L"无法准备工作磁盘。\n" + disk_path;
                 return result;
             }
         }
-        if (!install && !qcow2_header(boot.disk)) {
+        if (!install && !qcow2_header(disk_path)) {
             disk_problem = true;
-            error = L"无法读取磁盘，或磁盘不是有效的 QCOW2 文件。\n" + boot.disk;
+            error = L"无法读取磁盘，或磁盘不是有效的 QCOW2 文件。\n" + disk_path;
             return ERROR_BAD_FORMAT;
         }
         if (WaitForSingleObject(abort_, 0) == WAIT_OBJECT_0) return ERROR_CANCELLED;
@@ -580,12 +584,12 @@ DWORD VmSession::worker()
         const auto firmware_log = logs + L"\\firmware.log";
         DeleteFileW(firmware_log.c_str());
         diagnostics.write(LogLevel::Info, std::string(install ? "Boot from ISO: " : "Boot from disk: ") +
-                          utf8(install ? boot.iso : boot.disk));
+                          utf8(install ? iso_path : disk_path));
 
-        const auto qemu_disk = portable_display_path(directory_, boot.disk);
-        const auto qemu_iso = portable_display_path(directory_, boot.iso);
+        const auto qemu_disk = portable_display_path(directory_, disk_path);
+        const auto qemu_iso = portable_display_path(directory_, iso_path);
         std::vector<std::wstring> args = {L"-L", L"runtime\\firmware", L"-machine", L"q35",
-            L"-smp", std::to_wstring(options_.cpus), L"-m", std::to_wstring(options_.memory_mib),
+            L"-smp", std::to_wstring(config_.cpus), L"-m", std::to_wstring(config_.memory_mib),
             L"-no-user-config", L"-nodefaults", L"-monitor", L"none", L"-serial", L"none",
             L"-netdev", L"user,id=nat",
             L"-device", L"virtio-net-pci,netdev=nat,addr=0x3,romfile=",
@@ -596,7 +600,7 @@ DWORD VmSession::worker()
             L"-chardev", L"pipe,id=management,path=" + qmp_name,
             L"-object", L"monitor-qmp,id=qmp,chardev=management"};
 
-        if (options_.whpx)
+        if (config_.whpx)
             args.insert(args.end(), {L"-accel", L"whpx"});
         args.insert(args.end(), {L"-accel", L"tcg"});
 
@@ -614,7 +618,7 @@ DWORD VmSession::worker()
                 L"driver=raw,node-name=installer-media,read-only=on,file.driver=file,file.filename=" + qemu_value(qemu_iso),
                 L"-device", L"ide-cd,bus=ide.1,drive=installer-media"});
         args.insert(args.end(), {L"-boot", install ? L"order=c,once=d" : L"order=c",
-            L"-name", L"guest=" + qemu_value(boot.name)});
+            L"-name", L"guest=" + qemu_value(config_.name)});
 
         state(VmState::Starting);
         Handle process(run_process(directory_, L"runtime\\qemu-system-x86_64.exe", args, log, input));
@@ -642,8 +646,8 @@ DWORD VmSession::worker()
             disk_problem = !install && WaitForSingleObject(process, 0) == WAIT_OBJECT_0;
             diagnostics.write(LogLevel::Error, "QEMU control pipe connection failed");
             error = disk_problem
-                ? L"QEMU 启动时退出。请在 data/logs/qemu.log 中查看磁盘或运行环境错误。\n" + boot.disk
-                : L"QEMU 未能建立控制连接。详细原因见 data/logs/qemu.log。";
+                ? L"QEMU 启动时退出。请在设置中的运行日志查看磁盘或运行环境错误。\n" + disk_path
+                : L"QEMU 未能建立控制连接。请在设置中的运行日志查看详细原因。";
             return finish_process(WaitForSingleObject(abort_, 0) == WAIT_OBJECT_0 ?
                                   ERROR_CANCELLED : ERROR_CONNECTION_ABORTED);
         }
@@ -667,8 +671,8 @@ DWORD VmSession::worker()
             disk_problem = !install && WaitForSingleObject(process, 0) == WAIT_OBJECT_0;
             diagnostics.write(LogLevel::Error, "QEMU control handshake failed");
             error = disk_problem
-                ? L"QEMU 启动时退出。请在 data/logs/qemu.log 中查看磁盘或运行环境错误。\n" + boot.disk
-                : L"QEMU 未能建立控制连接。详细原因见 data/logs/qemu.log。";
+                ? L"QEMU 启动时退出。请在设置中的运行日志查看磁盘或运行环境错误。\n" + disk_path
+                : L"QEMU 未能建立控制连接。请在设置中的运行日志查看详细原因。";
             return finish_process(WaitForSingleObject(abort_, 0) == WAIT_OBJECT_0 ?
                                   ERROR_CANCELLED : ERROR_CONNECTION_ABORTED);
         }
@@ -747,16 +751,16 @@ DWORD VmSession::worker()
                 switch (firmware.read(firmware_log)) {
                 case BootResult::Disk:
                     watch_boot = false;
-                    if (install && !save_installed_disk(directory_, boot, pipe + L".yml")) {
-                        diagnostics.write(LogLevel::Error, "Could not update kapsel.yml for " + utf8(boot.disk));
-                        auto* message = new std::wstring(L"新磁盘已启动，但 kapsel.yml 未能更新：" +
-                                                         portable_display_path(directory_, boot.disk));
+                    if (install && !save_installed_disk(directory_, disk_path)) {
+                        diagnostics.write(LogLevel::Error, "Could not save installed disk: " + utf8(disk_path));
+                        auto* message = new std::wstring(L"新磁盘已启动，但未能自动保存配置：" +
+                                                         portable_display_path(directory_, disk_path));
                         if (!PostMessageW(window_, VM_CONFIG_NOTICE, 0, reinterpret_cast<LPARAM>(message)))
                             delete message;
                     } else if (install) {
-                        diagnostics.write(LogLevel::Info, "Saved boot disk to kapsel.yml: " + utf8(boot.disk));
-                        auto* message = new std::wstring(L"已从新磁盘启动，并自动更新 kapsel.yml：" +
-                                                         portable_display_path(directory_, boot.disk));
+                        diagnostics.write(LogLevel::Info, "Saved boot disk to config: " + utf8(disk_path));
+                        auto* message = new std::wstring(L"已从新磁盘启动，并自动更新虚拟机配置：" +
+                                                         portable_display_path(directory_, disk_path));
                         if (!PostMessageW(window_, VM_CONFIG_NOTICE, 0, reinterpret_cast<LPARAM>(message)))
                             delete message;
                     }
@@ -764,7 +768,7 @@ DWORD VmSession::worker()
                 case BootResult::Failed:
                     disk_problem = !install;
                     error = install ? L"固件无法从安装镜像或新磁盘启动。" :
-                                      L"固件无法从 kapsel.yml 指定的磁盘启动。";
+                                      L"固件无法从当前工作磁盘启动。";
                     watch_boot = false;
                     break;
                 case BootResult::Pending:
@@ -879,7 +883,7 @@ DWORD VmSession::worker()
         state(VmState::Stopped, result);
     } else {
         if (error.empty()) error = L"虚拟机异常退出。详细原因见 data/logs/。";
-        report_failure(std::move(error), result, disk_problem && file_exists(boot.iso));
+        report_failure(std::move(error), result, disk_problem && file_exists(iso_path));
     }
     return 0;
 }
