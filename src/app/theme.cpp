@@ -261,20 +261,6 @@ void draw_icon(HDC dc, Icon icon, const RECT& rect, COLORREF color, unsigned dpi
         }
         break;
     }
-    case Icon::Power: {
-        const float r = s(5.5f);
-        // Open top arc from -52 deg to +232 deg (284 deg sweep)
-        g.DrawArc(&pen, cx - r, cy - r + s(0.5f), r * 2.0f, r * 2.0f, -52.0f, 284.0f);
-        g.DrawLine(&pen, cx, cy - s(6.5f), cx, cy - s(0.5f));
-        break;
-    }
-    case Icon::Restart: {
-        const float r = s(5.2f);
-        g.DrawArc(&pen, cx - r, cy - r, r * 2.0f, r * 2.0f, -45.0f, 295.0f);
-        g.DrawLine(&pen, cx + s(4.2f), cy - s(5.2f), cx + s(4.6f), cy - s(1.8f));
-        g.DrawLine(&pen, cx + s(4.6f), cy - s(1.8f), cx + s(1.2f), cy - s(2.2f));
-        break;
-    }
     case Icon::Cpu: {
         const float sz = s(8.6f);
         Gdiplus::GraphicsPath body;
@@ -340,19 +326,6 @@ void draw_icon(HDC dc, Icon icon, const RECT& rect, COLORREF color, unsigned dpi
         p.AddLine(x0 + w, y0 + h, x0, y0 + h);
         p.CloseFigure();
         g.DrawPath(&pen, &p);
-        break;
-    }
-    case Icon::File: {
-        const float w = s(10.0f);
-        const float h = s(12.2f);
-        const float x0 = cx - w * 0.5f;
-        const float y0 = cy - h * 0.5f;
-        Gdiplus::GraphicsPath p;
-        add_round_rect_path(p, x0, y0, w, h, s(1.8f));
-        g.DrawPath(&pen, &p);
-        g.DrawLine(&pen, cx - s(2.6f), cy - s(2.2f), cx + s(2.6f), cy - s(2.2f));
-        g.DrawLine(&pen, cx - s(2.6f), cy + s(0.4f), cx + s(2.6f), cy + s(0.4f));
-        g.DrawLine(&pen, cx - s(2.6f), cy + s(3.0f), cx + s(1.2f), cy + s(3.0f));
         break;
     }
     case Icon::Refresh: {
@@ -433,13 +406,6 @@ void draw_icon(HDC dc, Icon icon, const RECT& rect, COLORREF color, unsigned dpi
         g.DrawEllipse(&pen, cx - r, cy - r, r * 2.0f, r * 2.0f);
         g.DrawLine(&pen, cx, cy - s(2.8f), cx, cy + s(0.6f));
         g.FillEllipse(&brush, cx - s(0.9f), cy + s(2.3f), s(1.8f), s(1.8f));
-        break;
-    }
-    case Icon::Disc: {
-        const float r_out = s(6.0f);
-        const float r_in = s(2.0f);
-        g.DrawEllipse(&pen, cx - r_out, cy - r_out, r_out * 2.0f, r_out * 2.0f);
-        g.DrawEllipse(&pen, cx - r_in, cy - r_in, r_in * 2.0f, r_in * 2.0f);
         break;
     }
     }

@@ -37,8 +37,6 @@ constexpr COLORREF close_press   = RGB(162, 34, 22);
 
 constexpr COLORREF banner_warn_bg     = RGB(46, 36, 20);
 constexpr COLORREF banner_warn_border = RGB(112, 84, 38);
-constexpr COLORREF banner_info_bg     = RGB(20, 36, 48);
-constexpr COLORREF banner_info_border = RGB(50, 92, 118);
 
 enum class Icon {
     Settings,
@@ -46,10 +44,7 @@ enum class Icon {
     Terminal,
     Logs,
     Play,
-    Power,
-    Restart,
     Folder,
-    File,
     Refresh,
     Copy,
     Plus,
@@ -59,7 +54,6 @@ enum class Icon {
     Restore,
     Close,
     Alert,
-    Disc,
 };
 
 struct DoubleBuffer {

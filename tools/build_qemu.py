@@ -96,29 +96,26 @@ def build(work, output, jobs, source_output):
                CC=f"{TARGET}-clang", CXX=f"{TARGET}-clang++")
     run(qemu_dir / "configure", f"--cross-prefix={TARGET}-",
         "--target-list=x86_64-softmmu", "--without-default-features",
-        "--without-default-devices", "--with-devices-x86_64=kapsel", "--enable-tools",
-        "--enable-tcg", "--enable-whpx", "--enable-vnc", "--disable-vnc-jpeg", "--disable-vnc-sasl",
+        "--without-default-devices", "--with-devices-x86_64=kapsel", "--disable-tools",
+        "--enable-tcg", "--enable-whpx", "--disable-vnc",
         "--enable-pixman", "--enable-slirp",
         "--disable-fdt",
         "--disable-docs", "--disable-werror", "--disable-debug-info",
         f"--extra-cflags=-I{sysroot}/include",
         f"--extra-ldflags=-L{sysroot}/lib", cwd=build_dir, env=env)
-    run("ninja", "-j", str(jobs), "qemu-system-x86_64.exe", "qemu-img.exe", cwd=build_dir, env=env)
+    run("ninja", "-j", str(jobs), "qemu-system-x86_64.exe", cwd=build_dir, env=env)
 
     output.mkdir(parents=True, exist_ok=True)
     firmware = output / "firmware"
     firmware.mkdir(exist_ok=True)
-    for name in ("bios-256k.bin", "kvmvapic.bin", "vgabios-stdvga.bin"):
+    for name in ("bios-256k.bin", "kvmvapic.bin"):
         shutil.copy2(qemu_dir / "pc-bios" / name, firmware)
-    keymaps = firmware / "keymaps"
-    keymaps.mkdir(exist_ok=True)
-    shutil.copy2(qemu_dir / "pc-bios" / "keymaps" / "en-us", keymaps / "en-us")
     for name in ("COPYING", "COPYING.LIB"):
         shutil.copy2(qemu_dir / name, output)
     toolchain_target = toolchain_bin.parent / TARGET
     libraries = {path.name.lower(): path for folder in (sysroot / "bin", toolchain_target / "bin")
                  for path in folder.glob("*.dll")}
-    pending = [build_dir / name for name in ("qemu-system-x86_64.exe", "qemu-img.exe")]
+    pending = [build_dir / "qemu-system-x86_64.exe"]
     for path in (build_dir / "subprojects" / "slirp").glob("*.dll"):
         libraries[path.name.lower()] = path
     shutil.copy2(slirp_dir / "COPYRIGHT", output / "libslirp-COPYRIGHT")

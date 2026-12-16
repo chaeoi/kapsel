@@ -12,11 +12,9 @@ class EmptyView {
 public:
     enum class Action {
         StartVm,
-        StartIso,
         OpenSettings,
         OpenLogs,
         OpenFolder,
-        BackgroundClick,
     };
 
     EmptyView(HWND parent, unsigned dpi, std::function<void(Action)> on_action);
@@ -27,8 +25,7 @@ public:
 
     HWND handle() const { return window_; }
     void set_dpi(unsigned dpi);
-    void update(const std::wstring& directory, const AppConfig& config,
-                bool recovery_available, const std::wstring& error_text);
+    void update(const AppConfig& config, const std::wstring& error_text);
 
 private:
     struct HitItem {
@@ -51,9 +48,7 @@ private:
     HFONT font_btn_{};
     HFONT font_link_{};
 
-    std::wstring directory_;
     AppConfig config_;
-    bool recovery_available_ = false;
     std::wstring error_text_;
 
     std::vector<HitItem> items_;

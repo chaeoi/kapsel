@@ -1451,8 +1451,13 @@ LRESULT TerminalView::handle(UINT message, WPARAM wp, LPARAM lp)
         }
         return 0;
     }
-    case WM_KEYDOWN:
     case WM_SYSKEYDOWN:
+        if (wp == VK_F4 && (lp & (1L << 29))) {
+            PostMessageW(GetParent(window_), WM_CLOSE, 0, 0);
+            return 0;
+        }
+        [[fallthrough]];
+    case WM_KEYDOWN:
         if (key_down(wp, lp)) return 0;
         break;
     case WM_CHAR:

@@ -1,11 +1,12 @@
 #include "vm_session.h"
 #include "qmp_client.h"
 #include "diagnostics/session_log.h"
+#include "version.h"
 
 #include <bcrypt.h>
 #include <algorithm>
-#include <cwchar>
-#include <filesystem>
+#include <functional>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -40,8 +41,7 @@ std::wstring quote(const std::wstring& argument)
 }
 
 HANDLE run_process(const std::wstring& directory, const std::wstring& executable,
-                   const std::vector<std::wstring>& arguments, HANDLE output, HANDLE input,
-                   const wchar_t* working_directory = nullptr)
+                   const std::vector<std::wstring>& arguments, HANDLE output, HANDLE input)
 {
     std::wstring command = quote(executable);
     for (const auto& argument : arguments)
@@ -56,7 +56,7 @@ HANDLE run_process(const std::wstring& directory, const std::wstring& executable
     PROCESS_INFORMATION process{};
     if (!CreateProcessW((directory + L'\\' + executable).c_str(), command.data(),
                         nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
-                        nullptr, working_directory ? working_directory : directory.c_str(), &info, &process))
+                        nullptr, directory.c_str(), &info, &process))
         return nullptr;
     CloseHandle(process.hThread);
     return process.hProcess;
@@ -99,16 +99,6 @@ std::wstring pipe_prefix()
     return prefix;
 }
 
-std::wstring qemu_value(const std::wstring& value)
-{
-    std::wstring escaped;
-    for (wchar_t character : value) {
-        escaped += character;
-        if (character == L',') escaped += character;
-    }
-    return escaped;
-}
-
 enum class BootResult { Pending, Disk, Failed };
 
 class FirmwareBoot {
@@ -129,7 +119,6 @@ public:
             while ((end = text_.find('\n')) != std::string::npos) {
                 const std::string_view line(text_.data(), end);
                 if (line.find("Booting from Hard Disk...") != line.npos) booting_disk_ = true;
-                if (line.find("Booting from DVD/CD...") != line.npos) booting_disk_ = false;
                 if (line.find("No bootable device.") != line.npos) return BootResult::Failed;
                 if (booting_disk_ && line.find("Booting from 0000:7c00") != line.npos)
                     return BootResult::Disk;
@@ -148,38 +137,73 @@ private:
     bool booting_disk_ = false;
 };
 
-DWORD prepare_disk(const std::wstring& disk_path, const std::wstring& seed_path, unsigned disk_gib,
-                   const std::wstring& directory, const std::wstring& temporary_name,
-                   HANDLE log, HANDLE input, HANDLE cancel, bool install)
+DWORD verify_debian_disk(const std::wstring& path, HANDLE cancel)
 {
-    const auto parent = std::filesystem::path(disk_path).parent_path();
-    std::error_code error;
-    std::filesystem::create_directories(parent, error);
-    if (error) return static_cast<DWORD>(error.value());
-    const auto temporary = (parent / temporary_name).native();
-    DWORD result = ERROR_SUCCESS;
-    if (!install) {
-        if (!CopyFileExW(seed_path.c_str(), temporary.c_str(), copy_progress, cancel,
-                         nullptr, COPY_FILE_FAIL_IF_EXISTS))
-            result = GetLastError();
-    } else {
-        Handle tool(run_process(directory, L"runtime\\qemu-img.exe",
-                    {L"create", L"-f", L"qcow2", temporary_name, std::to_wstring(disk_gib) + L"G"},
-                    log, input, parent.c_str()));
-        if (!tool.valid()) return GetLastError();
-        const HANDLE waits[] = {tool, cancel};
-        const DWORD event = WaitForMultipleObjects(2, waits, FALSE, 15000);
-        if (event != WAIT_OBJECT_0) {
-            result = event == WAIT_TIMEOUT ? ERROR_TIMEOUT :
-                     event == WAIT_OBJECT_0 + 1 ? ERROR_CANCELLED : GetLastError();
-            TerminateProcess(tool, 1);
-            WaitForSingleObject(tool, 3000);
-        } else {
-            DWORD exit_code = 1;
-            if (!GetExitCodeProcess(tool, &exit_code) || exit_code) result = ERROR_GEN_FAILURE;
+    if (!qcow2_header(path)) return ERROR_BAD_FORMAT;
+    constexpr std::string_view expected = KAPSEL_DEBIAN_SHA256;
+    if (expected.empty()) return ERROR_SUCCESS; // Standalone builds have no packaged image.
+
+    Handle file(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                            OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
+    if (!file.valid()) return GetLastError();
+
+    BCRYPT_ALG_HANDLE algorithm{};
+    BCRYPT_HASH_HANDLE hash{};
+    if (BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0)
+        return ERROR_GEN_FAILURE;
+    DWORD result = ERROR_GEN_FAILURE;
+    if (BCryptCreateHash(algorithm, &hash, nullptr, 0, nullptr, 0, 0) >= 0) {
+        std::vector<unsigned char> buffer(256 * 1024);
+        for (;;) {
+            if (WaitForSingleObject(cancel, 0) == WAIT_OBJECT_0) {
+                result = ERROR_CANCELLED;
+                break;
+            }
+            DWORD count = 0;
+            if (!ReadFile(file, buffer.data(), static_cast<DWORD>(buffer.size()), &count, nullptr)) {
+                result = GetLastError();
+                break;
+            }
+            if (!count) {
+                unsigned char digest[32];
+                if (BCryptFinishHash(hash, digest, sizeof(digest), 0) < 0) break;
+                constexpr char hex[] = "0123456789abcdef";
+                std::string actual;
+                for (auto byte : digest) {
+                    actual += hex[byte >> 4];
+                    actual += hex[byte & 15];
+                }
+                result = actual == expected ? ERROR_SUCCESS : ERROR_CRC;
+                break;
+            }
+            if (BCryptHashData(hash, buffer.data(), count, 0) < 0) break;
         }
+        BCryptDestroyHash(hash);
     }
-    if (result == ERROR_SUCCESS && !MoveFileW(temporary.c_str(), disk_path.c_str()))
+    BCryptCloseAlgorithmProvider(algorithm, 0);
+    return result;
+}
+
+DWORD prepare_disk(const std::wstring& seed, const std::wstring& disk,
+                   const std::wstring& temporary, HANDLE cancel, bool reinstall)
+{
+    if (!CopyFileExW(seed.c_str(), temporary.c_str(), copy_progress, cancel,
+                     nullptr, COPY_FILE_FAIL_IF_EXISTS)) {
+        const DWORD error = GetLastError();
+        if (error != ERROR_FILE_EXISTS && error != ERROR_ALREADY_EXISTS)
+            DeleteFileW(temporary.c_str());
+        return error;
+    }
+
+    // Only the final same-directory rename may replace a user's working disk.
+    DWORD result = ERROR_SUCCESS;
+    if (!SetFileAttributesW(temporary.c_str(), FILE_ATTRIBUTE_NORMAL))
+        result = GetLastError();
+    else
+        result = verify_debian_disk(temporary, cancel);
+    if (WaitForSingleObject(cancel, 0) == WAIT_OBJECT_0) result = ERROR_CANCELLED;
+    const DWORD flags = MOVEFILE_WRITE_THROUGH | (reinstall ? MOVEFILE_REPLACE_EXISTING : 0);
+    if (result == ERROR_SUCCESS && !MoveFileExW(temporary.c_str(), disk.c_str(), flags))
         result = GetLastError();
     if (result != ERROR_SUCCESS) DeleteFileW(temporary.c_str());
     return result;
@@ -302,23 +326,16 @@ VmSession::VmSession(HWND window, const std::wstring& directory)
 VmSession::~VmSession()
 {
     if (thread_) {
-        if (abort_) SetEvent(abort_);
+        stop();
         WaitForSingleObject(thread_, INFINITE);
         CloseHandle(thread_);
     }
-    vnc_.close();
-    if (command_) CloseHandle(command_);
     if (resize_event_) CloseHandle(resize_event_);
     if (input_event_) CloseHandle(input_event_);
     if (abort_) CloseHandle(abort_);
 }
 
-bool VmSession::active() const
-{
-    return thread_ && WaitForSingleObject(thread_, 0) == WAIT_TIMEOUT;
-}
-
-bool VmSession::start(AppConfig config, uint16_t cols, uint16_t rows, bool recover)
+bool VmSession::start(AppConfig config, uint16_t cols, uint16_t rows, bool reinstall)
 {
     if (thread_) {
         // Avoid startup race right after VmState::Stopped was posted.
@@ -327,19 +344,14 @@ bool VmSession::start(AppConfig config, uint16_t cols, uint16_t rows, bool recov
         CloseHandle(thread_);
         thread_ = nullptr;
     }
-    if (!command_) command_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!resize_event_) resize_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!input_event_) input_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!abort_) abort_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!command_ || !resize_event_ || !input_event_ || !abort_) return false;
+    if (!resize_event_ || !input_event_ || !abort_) return false;
 
-    ResetEvent(command_);
     ResetEvent(resize_event_);
     ResetEvent(input_event_);
     ResetEvent(abort_);
-    cad_pending_ = false;
-    reset_pending_ = false;
-    screen_notified_ = false;
     console_size_ = (static_cast<uint32_t>(std::clamp<uint16_t>(cols, 20, 320)) << 16) |
                     std::clamp<uint16_t>(rows, 6, 120);
 
@@ -354,19 +366,17 @@ bool VmSession::start(AppConfig config, uint16_t cols, uint16_t rows, bool recov
 
     AcquireSRWLockExclusive(&failure_lock_);
     failure_.clear();
-    offer_iso_ = false;
     ReleaseSRWLockExclusive(&failure_lock_);
 
-    config_ = std::move(config);
-    recover_ = recover;
+    config_ = reinstall ? AppConfig{} : config;
+    reinstall_ = reinstall;
     thread_ = CreateThread(nullptr, 0, worker_entry, this, 0, nullptr);
     return thread_ != nullptr;
 }
 
-void VmSession::shutdown(bool force)
+void VmSession::stop()
 {
-    if (force && abort_) SetEvent(abort_);
-    else if (!force && command_) SetEvent(command_);
+    if (abort_) SetEvent(abort_);
 }
 
 void VmSession::send_console_input(const char* bytes, size_t length)
@@ -385,28 +395,6 @@ void VmSession::resize_console(uint16_t cols, uint16_t rows)
                             std::clamp<uint16_t>(rows, 6, 120);
     if (console_size_.exchange(packed) != packed && resize_event_)
         SetEvent(resize_event_);
-}
-
-void VmSession::send_screen_key(bool down, uint32_t keysym, uint32_t xt_keycode)
-{
-    vnc_.send_key(down, keysym, xt_keycode);
-}
-
-void VmSession::send_screen_pointer(uint8_t button_mask, uint16_t x, uint16_t y)
-{
-    vnc_.send_pointer(button_mask, x, y);
-}
-
-void VmSession::send_ctrl_alt_del()
-{
-    cad_pending_ = true;
-    if (resize_event_) SetEvent(resize_event_);
-}
-
-void VmSession::reset_vm()
-{
-    reset_pending_ = true;
-    if (resize_event_) SetEvent(resize_event_);
 }
 
 void VmSession::enqueue_console_output(const char* bytes, size_t length)
@@ -433,18 +421,6 @@ bool VmSession::take_console_output(std::string& out)
     return !out.empty();
 }
 
-void VmSession::notify_screen_frame()
-{
-    if (!screen_notified_.exchange(true) && IsWindow(window_))
-        PostMessageW(window_, VM_SCREEN_FRAME, 0, 0);
-}
-
-bool VmSession::screen_snapshot(std::vector<uint32_t>& pixels, int& width, int& height) const
-{
-    const_cast<VmSession*>(this)->screen_notified_ = false;
-    return vnc_.snapshot(pixels, width, height);
-}
-
 std::wstring VmSession::log_folder() const
 {
     return directory_ + L"\\data\\logs";
@@ -458,19 +434,10 @@ std::wstring VmSession::failure() const
     return message;
 }
 
-bool VmSession::can_recover() const
-{
-    AcquireSRWLockShared(&failure_lock_);
-    const bool offer_iso = offer_iso_;
-    ReleaseSRWLockShared(&failure_lock_);
-    return offer_iso;
-}
-
-void VmSession::report_failure(std::wstring message, DWORD error, bool offer_iso)
+void VmSession::report_failure(std::wstring message, DWORD error)
 {
     AcquireSRWLockExclusive(&failure_lock_);
     failure_ = std::move(message);
-    offer_iso_ = offer_iso;
     ReleaseSRWLockExclusive(&failure_lock_);
     state(VmState::Stopped, error);
 }
@@ -490,7 +457,6 @@ DWORD VmSession::worker()
 {
     const std::wstring folder = directory_ + L"\\data";
     const auto logs = log_folder();
-    constexpr ULONGLONG shutdown_timeout_ms = 10000;
     for (const auto& path : {folder, logs}) {
         if (!CreateDirectoryW(path.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
             report_failure(L"无法创建数据或日志目录。请检查便携包目录的写入权限。", GetLastError());
@@ -509,27 +475,16 @@ DWORD VmSession::worker()
         report_failure(L"无法写入 data/logs/kapsel.log。", ERROR_ACCESS_DENIED);
         return 0;
     }
-    std::wstring disk_path = resolve_media_path(directory_, config_.disk);
-    const std::wstring seed_path = resolve_media_path(directory_, config_.seed);
-    const std::wstring iso_path  = resolve_media_path(directory_, config_.iso);
+    const auto disk_path = folder + L"\\system.qcow2";
+    const auto seed_path = directory_ + L"\\images\\debian.qcow2";
     std::wstring error;
-    if (disk_path.empty() && iso_path.empty()) {
-        error = L"请在设置中选择工作磁盘或安装 ISO 镜像。";
-        diagnostics.write(LogLevel::Error, utf8(error));
-        report_failure(std::move(error), ERROR_INVALID_DATA);
-        return 0;
-    }
-    const bool install = recover_ || disk_path.empty();
-    const bool terminal = !install && config_.terminal;
-    terminal_ = terminal;
-    bool disk_problem = false;
-    diagnostics.write(LogLevel::Info, "Starting " + utf8(config_.name) +
-                      (terminal ? " (terminal)" : " (screen)"));
+    diagnostics.write(LogLevel::Info, reinstall_ ? "Reinstalling Debian 13" : "Starting Debian 13");
     diagnostics.write(LogLevel::Debug, "vCPUs=" + std::to_string(config_.cpus) +
                       ", memory_mib=" + std::to_string(config_.memory_mib) +
                       (config_.whpx ? ", acceleration=WHPX with TCG fallback" : ", acceleration=TCG"));
 
     const auto execute = [&]() -> DWORD {
+        if (WaitForSingleObject(abort_, 0) == WAIT_OBJECT_0) return ERROR_CANCELLED;
         const auto qemu_log = logs + L"\\qemu.log";
         MoveFileExW(qemu_log.c_str(), (logs + L"\\qemu.previous.log").c_str(), MOVEFILE_REPLACE_EXISTING);
         Handle log(CreateFileW(qemu_log.c_str(), GENERIC_WRITE,
@@ -540,95 +495,84 @@ DWORD VmSession::worker()
                                  &inherit, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
         if (!input.valid()) return GetLastError();
 
-        if (install && !file_exists(iso_path)) {
-            error = L"找不到指定的安装 ISO 镜像，请在设置中重新选择。\n" + iso_path;
-            return ERROR_FILE_NOT_FOUND;
-        }
         const std::wstring pipe = pipe_prefix();
         if (pipe.empty()) return ERROR_GEN_FAILURE;
-        if (install) disk_path = next_install_disk_path(folder);
-        if (!file_exists(disk_path)) {
-            if (!install && !file_exists(seed_path)) {
-                disk_problem = true;
-                error = L"找不到工作磁盘，也没有可用的初始镜像。\n" + disk_path;
+        if (reinstall_ || !file_exists(disk_path)) {
+            if (!file_exists(seed_path)) {
+                error = L"找不到 images/debian.qcow2。请从便携包中重新解压该文件。";
                 return ERROR_FILE_NOT_FOUND;
             }
-            state(VmState::Preparing);
-            diagnostics.write(LogLevel::Info, install ? "Creating the installation disk" : "Copying the seed disk");
-            const DWORD result = prepare_disk(disk_path, seed_path, config_.disk_gib, directory_,
-                                              pipe + L".partial", log, input, abort_, install);
+            // Check that settings can be reset before replacing the disk.
+            const auto config_path = folder + L"\\config.ini";
+            Handle settings(reinstall_ ? CreateFileW(config_path.c_str(), DELETE, FILE_SHARE_READ,
+                nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr) : nullptr);
+            if (reinstall_ && !settings.valid() && GetLastError() != ERROR_FILE_NOT_FOUND) {
+                const DWORD code = GetLastError();
+                error = L"无法重装。请检查 data/config.ini 的写入权限及文件占用情况。";
+                return code;
+            }
+            if (!reinstall_) state(VmState::Preparing);
+            diagnostics.write(LogLevel::Info, "Copying and verifying the bundled Debian disk");
+            const DWORD result = prepare_disk(seed_path, disk_path, folder + L"\\" + pipe + L".partial",
+                                              abort_, reinstall_);
             if (result != ERROR_SUCCESS) {
-                disk_problem = !install;
-                error = L"无法准备工作磁盘。\n" + disk_path;
+                if (result == ERROR_BAD_FORMAT || result == ERROR_CRC)
+                    error = L"内置 Debian 文件校验失败。请重新解压原版便携包。";
+                else if (result == ERROR_DISK_FULL)
+                    error = L"磁盘空间不足，无法创建 Debian 系统盘。请清理空间后重试。";
+                else
+                    error = L"无法创建 Debian 系统盘。请检查 data 目录的写入权限及文件占用情况。";
                 return result;
             }
-        }
-        if (!install && !qcow2_header(disk_path)) {
-            disk_problem = true;
-            error = L"无法读取磁盘，或磁盘不是有效的 QCOW2 文件。\n" + disk_path;
+            if (reinstall_) {
+                FILE_DISPOSITION_INFO remove{TRUE};
+                if (settings.valid() && !SetFileInformationByHandle(settings, FileDispositionInfo,
+                                                                     &remove, sizeof(remove))) {
+                    const DWORD code = GetLastError();
+                    error = L"Debian 已重装，但无法恢复默认设置。请检查 data/config.ini 的写入权限。";
+                    return code;
+                }
+                diagnostics.write(LogLevel::Info, "Debian reinstalled with default settings");
+            }
+        } else if (!qcow2_header(disk_path)) {
+            error = L"无法读取 data/system.qcow2。请检查系统盘，或在设置中重装 Debian。";
             return ERROR_BAD_FORMAT;
         }
         if (WaitForSingleObject(abort_, 0) == WAIT_OBJECT_0) return ERROR_CANCELLED;
-
-        uint16_t vnc_port = 0;
-        if (!terminal) {
-            vnc_port = vnc_.listen_loopback();
-            if (!vnc_port) {
-                error = L"无法初始化图形显示通道。";
-                return ERROR_GEN_FAILURE;
-            }
-        }
 
         const std::wstring qmp_name = pipe + L"-qmp";
         const std::wstring console_name = pipe + L"-console";
         const auto firmware_log = logs + L"\\firmware.log";
         DeleteFileW(firmware_log.c_str());
-        diagnostics.write(LogLevel::Info, std::string(install ? "Boot from ISO: " : "Boot from disk: ") +
-                          utf8(install ? iso_path : disk_path));
+        diagnostics.write(LogLevel::Info, "Boot from disk: data/system.qcow2");
 
-        const auto qemu_disk = portable_display_path(directory_, disk_path);
-        const auto qemu_iso = portable_display_path(directory_, iso_path);
         std::vector<std::wstring> args = {L"-L", L"runtime\\firmware", L"-machine", L"q35",
             L"-smp", std::to_wstring(config_.cpus), L"-m", std::to_wstring(config_.memory_mib),
             L"-no-user-config", L"-nodefaults", L"-monitor", L"none", L"-serial", L"none",
             L"-netdev", L"user,id=nat",
             L"-device", L"virtio-net-pci,netdev=nat,addr=0x3,romfile=",
-            L"-blockdev", L"driver=qcow2,node-name=system-disk,file.driver=file,file.filename=" + qemu_value(qemu_disk),
+            L"-blockdev", L"driver=qcow2,node-name=system-disk,file.driver=file,file.filename=data/system.qcow2",
             L"-device", L"virtio-blk-pci,drive=system-disk",
             L"-chardev", L"file,id=firmware,path=data/logs/firmware.log",
             L"-device", L"isa-debugcon,iobase=0x402,chardev=firmware",
             L"-chardev", L"pipe,id=management,path=" + qmp_name,
-            L"-object", L"monitor-qmp,id=qmp,chardev=management"};
+            L"-object", L"monitor-qmp,id=qmp,chardev=management",
+            L"-display", L"none", L"-vga", L"none", L"-boot", L"order=c",
+            L"-chardev", L"pipe,id=kapsel-shell,path=" + console_name,
+            L"-device", L"virtio-serial-pci,id=consolebus",
+            L"-device", L"virtconsole,bus=consolebus.0,chardev=kapsel-shell"};
 
         if (config_.whpx)
             args.insert(args.end(), {L"-accel", L"whpx"});
         args.insert(args.end(), {L"-accel", L"tcg"});
 
-        if (terminal) {
-            args.insert(args.end(), {L"-display", L"none", L"-vga", L"none",
-                L"-chardev", L"pipe,id=kapsel-shell,path=" + console_name,
-                L"-device", L"virtio-serial-pci,id=consolebus",
-                L"-device", L"virtconsole,bus=consolebus.0,chardev=kapsel-shell"});
-        } else {
-            args.insert(args.end(), {L"-display", L"vnc=127.0.0.1:" + std::to_wstring(vnc_port) + L",reverse=on",
-                L"-vga", L"std"});
-        }
-        if (install)
-            args.insert(args.end(), {L"-blockdev",
-                L"driver=raw,node-name=installer-media,read-only=on,file.driver=file,file.filename=" + qemu_value(qemu_iso),
-                L"-device", L"ide-cd,bus=ide.1,drive=installer-media"});
-        args.insert(args.end(), {L"-boot", install ? L"order=c,once=d" : L"order=c",
-            L"-name", L"guest=" + qemu_value(config_.name)});
-
         state(VmState::Starting);
         Handle process(run_process(directory_, L"runtime\\qemu-system-x86_64.exe", args, log, input));
         if (!process.valid()) {
-            vnc_.close();
             error = L"无法启动 QEMU。请检查便携包的 runtime 目录是否完整。";
             return GetLastError();
         }
         const auto finish_process = [&](DWORD code) -> DWORD {
-            vnc_.close();
             if (WaitForSingleObject(process, 0) == WAIT_TIMEOUT) {
                 if (!TerminateProcess(process, 1) &&
                     WaitForSingleObject(process, 0) == WAIT_TIMEOUT)
@@ -642,248 +586,84 @@ DWORD VmSession::worker()
 
         // Connect pipes in the exact order QEMU creates chardevs so ConnectNamedPipe never deadlocks.
         Handle qmp(connect_vm_pipe(qmp_name, process, abort_));
-        if (!qmp.valid()) {
-            disk_problem = !install && WaitForSingleObject(process, 0) == WAIT_OBJECT_0;
-            diagnostics.write(LogLevel::Error, "QEMU control pipe connection failed");
-            error = disk_problem
-                ? L"QEMU 启动时退出。请在设置中的运行日志查看磁盘或运行环境错误。\n" + disk_path
-                : L"QEMU 未能建立控制连接。请在设置中的运行日志查看详细原因。";
-            return finish_process(WaitForSingleObject(abort_, 0) == WAIT_OBJECT_0 ?
-                                  ERROR_CANCELLED : ERROR_CONNECTION_ABORTED);
+        Handle console_pipe(qmp.valid() ? connect_vm_pipe(console_name, process, abort_) : nullptr);
+        if (!console_pipe.valid() || !initialize_qmp(qmp, abort_)) {
+            if (WaitForSingleObject(abort_, 0) == WAIT_OBJECT_0)
+                return finish_process(ERROR_CANCELLED);
+            error = L"无法连接 Debian 终端。请在运行日志中查看 qemu.log。";
+            return finish_process(ERROR_CONNECTION_ABORTED);
         }
 
-        Handle console_pipe(terminal ? connect_vm_pipe(console_name, process, abort_) : nullptr);
-        if (terminal && !console_pipe.valid()) {
-            diagnostics.write(LogLevel::Error, "QEMU console pipe connection failed");
-            error = L"QEMU 未能建立终端通道。详细原因见 data/logs/qemu.log。";
-            return finish_process(WaitForSingleObject(abort_, 0) == WAIT_OBJECT_0 ?
-                                  ERROR_CANCELLED : ERROR_CONNECTION_ABORTED);
-        }
-
-        if (!terminal && !vnc_.accept_and_start(process, abort_, [this] { notify_screen_frame(); })) {
-            diagnostics.write(LogLevel::Error, "QEMU VNC display handshake failed");
-            error = L"QEMU 未能建立图形显示连接。详细原因见 data/logs/qemu.log。";
-            return finish_process(WaitForSingleObject(abort_, 0) == WAIT_OBJECT_0 ?
-                                  ERROR_CANCELLED : ERROR_CONNECTION_ABORTED);
-        }
-
-        if (!initialize_qmp(qmp, abort_)) {
-            disk_problem = !install && WaitForSingleObject(process, 0) == WAIT_OBJECT_0;
-            diagnostics.write(LogLevel::Error, "QEMU control handshake failed");
-            error = disk_problem
-                ? L"QEMU 启动时退出。请在设置中的运行日志查看磁盘或运行环境错误。\n" + disk_path
-                : L"QEMU 未能建立控制连接。请在设置中的运行日志查看详细原因。";
-            return finish_process(WaitForSingleObject(abort_, 0) == WAIT_OBJECT_0 ?
-                                  ERROR_CANCELLED : ERROR_CONNECTION_ABORTED);
-        }
-
-        uint32_t sent_console_size = 0;
-        if (terminal) {
-            sent_console_size = console_size_.load();
-            ::resize_console(qmp, abort_, sent_console_size);
-        }
-
+        uint32_t sent_console_size = console_size_.load();
+        ::resize_console(qmp, abort_, sent_console_size);
         Handle pump_stop(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+        if (!pump_stop.valid()) return finish_process(GetLastError());
         ConsolePumpContext pump_ctx{
             console_pipe, pump_stop, input_event_, &input_lock_, &input_buffer_,
             [this](const char* data, size_t n) { enqueue_console_output(data, n); }
         };
-        Handle pump_thread(terminal ? CreateThread(nullptr, 0, console_pump_entry, &pump_ctx, 0, nullptr) : nullptr);
-        const auto stop_pump = [&] {
-            if (pump_stop.valid()) SetEvent(pump_stop);
-            if (pump_thread.valid()) WaitForSingleObject(pump_thread, 3000);
-        };
+        Handle pump_thread(CreateThread(nullptr, 0, console_pump_entry, &pump_ctx, 0, nullptr));
+        if (!pump_thread.valid()) return finish_process(GetLastError());
 
-        state(VmState::Running, terminal ? 1 : 0);
+        state(VmState::Running);
         diagnostics.write(LogLevel::Info, "QEMU ready (pid=" + std::to_string(GetProcessId(process)) + ")");
 
-        Handle read_event(CreateEventW(nullptr, TRUE, FALSE, nullptr));
-        if (!read_event.valid()) {
-            stop_pump();
-            return finish_process(GetLastError());
-        }
-        OVERLAPPED reader{};
-        reader.hEvent = read_event;
-        char packet[4096];
-        std::string pending;
-        bool reading = false;
-        bool management_open = true;
-        bool stopping = false;
         FirmwareBoot firmware;
         bool watch_boot = true;
         const auto boot_deadline = GetTickCount64() + 15000;
-        ULONGLONG stop_deadline = 0;
-        const auto begin_shutdown = [&] {
-            if (stopping) return;
-            stopping = true;
-            stop_deadline = GetTickCount64() + shutdown_timeout_ms;
-            state(VmState::Stopping);
-        };
-        const auto consume = [&](DWORD count) {
-            pending.append(packet, count);
-            size_t end;
-            while ((end = pending.find('\n')) != std::string::npos) {
-                const std::string_view line(pending.data(), end);
-                if (line.find("\"event\"") != std::string_view::npos) {
-                    if (line.find("\"POWERDOWN\"") != std::string_view::npos) {
-                        diagnostics.write(LogLevel::Info, "QEMU signaled the guest power button");
-                        begin_shutdown();
-                    } else if (line.find("\"SHUTDOWN\"") != std::string_view::npos) {
-                        diagnostics.write(LogLevel::Info, "Guest shutdown event received");
-                    }
-                } else if (line.find("\"error\"") != std::string_view::npos &&
-                           line.find("\"id\": 2") != std::string_view::npos) {
-                    diagnostics.write(LogLevel::Warning, "QEMU rejected the shutdown request");
-                    stop_deadline = GetTickCount64();
-                } else if (line.find("\"error\"") != std::string_view::npos &&
-                           line.find("\"id\":2") != std::string_view::npos) {
-                    diagnostics.write(LogLevel::Warning, "QEMU rejected the shutdown request");
-                    stop_deadline = GetTickCount64();
-                }
-                pending.erase(0, end + 1);
-            }
-            if (pending.size() > 16384) pending.clear();
-        };
-
-        const HANDLE waits[] = {process, abort_, command_, resize_event_, read_event};
+        const HANDLE waits[] = {process, abort_, resize_event_};
+        DWORD result = ERROR_SUCCESS;
         while (true) {
             if (watch_boot) {
-                switch (firmware.read(firmware_log)) {
-                case BootResult::Disk:
-                    watch_boot = false;
-                    if (install && !save_installed_disk(directory_, disk_path)) {
-                        diagnostics.write(LogLevel::Error, "Could not save installed disk: " + utf8(disk_path));
-                        auto* message = new std::wstring(L"新磁盘已启动，但未能自动保存配置：" +
-                                                         portable_display_path(directory_, disk_path));
-                        if (!PostMessageW(window_, VM_CONFIG_NOTICE, 0, reinterpret_cast<LPARAM>(message)))
-                            delete message;
-                    } else if (install) {
-                        diagnostics.write(LogLevel::Info, "Saved boot disk to config: " + utf8(disk_path));
-                        auto* message = new std::wstring(L"已从新磁盘启动，并自动更新虚拟机配置：" +
-                                                         portable_display_path(directory_, disk_path));
-                        if (!PostMessageW(window_, VM_CONFIG_NOTICE, 0, reinterpret_cast<LPARAM>(message)))
-                            delete message;
-                    }
-                    break;
-                case BootResult::Failed:
-                    disk_problem = !install;
-                    error = install ? L"固件无法从安装镜像或新磁盘启动。" :
-                                      L"固件无法从当前工作磁盘启动。";
-                    watch_boot = false;
-                    break;
-                case BootResult::Pending:
-                    if (!install && GetTickCount64() >= boot_deadline) watch_boot = false;
+                const auto boot = firmware.read(firmware_log);
+                if (boot == BootResult::Failed) {
+                    error = L"无法从系统盘启动 Debian。请检查运行日志，或在设置中重装 Debian。";
+                    result = ERROR_BAD_FORMAT;
                     break;
                 }
-                if (!error.empty()) {
-                    if (reading) {
-                        CancelIoEx(qmp, &reader);
-                        DWORD discarded = 0;
-                        GetOverlappedResult(qmp, &reader, &discarded, TRUE);
-                    }
-                    stop_pump();
-                    return finish_process(ERROR_BAD_FORMAT);
-                }
+                watch_boot = boot == BootResult::Pending && GetTickCount64() < boot_deadline;
             }
-            if (management_open && !reading) {
-                ResetEvent(read_event);
-                DWORD count = 0;
-                if (ReadFile(qmp, packet, sizeof(packet), &count, &reader)) {
-                    if (count) {
-                        consume(count);
-                        continue;
-                    }
-                    management_open = false;
-                } else {
-                    reading = GetLastError() == ERROR_IO_PENDING;
-                    management_open = reading;
-                }
-                if (!management_open) {
-                    ResetEvent(read_event);
-                    diagnostics.write(LogLevel::Debug, "QEMU control pipe closed");
-                }
-            }
-            const auto now = GetTickCount64();
-            DWORD timeout = !stop_deadline ? INFINITE :
-                static_cast<DWORD>(stop_deadline > now ? stop_deadline - now : 0);
-            if (watch_boot) timeout = std::min<DWORD>(timeout, install ? 500 : 80);
-            const DWORD event = WaitForMultipleObjects(reading ? 5 : 4, waits, FALSE, timeout);
-            if (event == WAIT_OBJECT_0 + 4) {
-                DWORD count = 0;
-                reading = false;
-                if (GetOverlappedResult(qmp, &reader, &count, FALSE) && count) {
-                    consume(count);
-                } else {
-                    management_open = false;
-                    diagnostics.write(LogLevel::Debug, "QEMU control pipe closed");
-                }
-                continue;
-            }
-            if (event == WAIT_OBJECT_0 + 3) {
-                if (management_open && terminal) {
-                    const uint32_t current = console_size_.load();
-                    if (current != sent_console_size) {
-                        if (::resize_console(qmp, abort_, current))
-                            sent_console_size = current;
-                    }
-                }
-                if (management_open && cad_pending_.exchange(false)) {
-                    ::send_ctrl_alt_del(qmp, abort_);
-                }
-                if (management_open && reset_pending_.exchange(false)) {
-                    diagnostics.write(LogLevel::Info, "Reset requested from Kapsel");
-                    ::request_reset(qmp, abort_);
-                }
-                continue;
-            }
+            const DWORD event = WaitForMultipleObjects(3, waits, FALSE, watch_boot ? 80 : INFINITE);
+            if (event == WAIT_TIMEOUT) continue;
             if (event == WAIT_OBJECT_0 + 2) {
-                if (!stopping) {
-                    diagnostics.write(LogLevel::Info, "Shutdown requested from Kapsel");
-                    begin_shutdown();
-                    if (!management_open || !request_powerdown(qmp, abort_)) {
-                        diagnostics.write(LogLevel::Warning, "Could not send the shutdown request");
-                        stop_deadline = GetTickCount64();
-                    }
-                }
+                const uint32_t current = console_size_.load();
+                if (current != sent_console_size && ::resize_console(qmp, abort_, current))
+                    sent_console_size = current;
                 continue;
             }
-            if (event == WAIT_TIMEOUT) {
-                if (!stop_deadline || GetTickCount64() < stop_deadline) continue;
-                diagnostics.write(LogLevel::Warning, "Guest still running after the shutdown deadline");
-                state(VmState::StopTimeout);
-                stop_deadline = 0;
-                stopping = false;
-                continue;
-            }
-
-            const DWORD wait_error = event == WAIT_FAILED ? GetLastError() : ERROR_SUCCESS;
-            if (reading) {
-                CancelIoEx(qmp, &reader);
-                DWORD discarded = 0;
-                GetOverlappedResult(qmp, &reader, &discarded, TRUE);
-            }
-            stop_pump();
             if (event == WAIT_OBJECT_0 + 1) {
-                diagnostics.write(LogLevel::Warning, "User confirmed force-close");
-                return finish_process(ERROR_CANCELLED);
+                result = ERROR_CANCELLED;
+            } else if (event == WAIT_FAILED) {
+                result = GetLastError();
+            } else {
+                DWORD code = 1;
+                GetExitCodeProcess(process, &code);
+                if (code) {
+                    diagnostics.failure("QEMU process exited", code);
+                    result = ERROR_GEN_FAILURE;
+                }
             }
-            if (event == WAIT_FAILED) return finish_process(wait_error);
-            vnc_.close();
-            DWORD code = 1;
-            GetExitCodeProcess(process, &code);
-            if (code) diagnostics.failure("QEMU process exited", code);
-            return code ? ERROR_GEN_FAILURE : ERROR_SUCCESS;
+            break;
         }
+        // QMP quit cuts guest power immediately but lets QEMU flush QCOW2 metadata.
+        if (result == ERROR_CANCELLED &&
+            (!quit_qemu(qmp, process) || WaitForSingleObject(process, 500) != WAIT_OBJECT_0))
+            diagnostics.write(LogLevel::Warning, "QEMU did not exit promptly, terminating process");
+        SetEvent(pump_stop);
+        result = finish_process(result);
+        WaitForSingleObject(pump_thread, INFINITE);
+        return result;
     };
-    const DWORD result = execute();
+    DWORD result = execute();
+    if (WaitForSingleObject(abort_, 0) == WAIT_OBJECT_0) result = ERROR_CANCELLED;
     if (result == ERROR_SUCCESS) diagnostics.write(LogLevel::Info, "VM stopped");
-    else if (result == ERROR_CANCELLED) diagnostics.write(LogLevel::Info, "Session ended after cancellation");
+    else if (result == ERROR_CANCELLED) diagnostics.write(LogLevel::Info, "Session closed");
     else diagnostics.failure("Session failed", result);
     if (result == ERROR_SUCCESS || result == ERROR_CANCELLED) {
         state(VmState::Stopped, result);
     } else {
         if (error.empty()) error = L"虚拟机异常退出。详细原因见 data/logs/。";
-        report_failure(std::move(error), result, disk_problem && file_exists(iso_path));
+        report_failure(std::move(error), result);
     }
     return 0;
 }

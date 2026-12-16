@@ -13,29 +13,23 @@ Windows x64 便携虚拟机。解压后直接双击 `Kapsel.exe`，无需任何�
 | 启动 | 双击 `Kapsel.exe` 直接进入会话，首次启动自动从 `images/debian.qcow2` 初始化工作磁盘 `data/system.qcow2`。再次双击会唤起当前窗口。 |
 | 终端交互 | 内置 `libvterm` 原生终端，支持 UTF-8 / 中文、256 色与真彩色、5000 行回滚、鼠标拖拽选区 / 双击选词 / 三击选行、`Ctrl+Shift+C` / `Ctrl+Shift+V`（及暗色右键菜单）复制粘贴。 |
 | 缩放与自动重排 | 拖动窗口边缘或按 `Ctrl+=`、`Ctrl+-`、`Ctrl+0` / `Ctrl+滚轮` 缩放字号时，已输出内容与历史回滚会自动重排，并同步更新 VirtIO 控制台 `hvc0` 行列（角落短暂显示当前尺寸）。 |
-| 电源与设置 | 顶部极简标题栏提供电源菜单（优雅关机 / 重启 / 强制关闭）与设置入口（`Ctrl+,`）。虚拟机名称、显示模式、磁盘/ISO 选择、系统重置、CPU/内存/WHPX 加速、终端字号与运行日志全部集中在自绘暗色设置窗内完成，配置自动保存在 `data/config.ini`。 |
-| 关机 | 在终端内运行 `poweroff`、点击标题栏电源菜单中的「优雅关机」，或直接关闭主窗口。客户机超过 10 秒仍未退出时，窗口顶部会显示非阻塞提示条，可继续等待或强制关闭。 |
+| 设置 | 点击右上角齿轮或按 `Ctrl+,`。字号立即生效，CPU、内存、WHPX 加速和调试日志设置在下次启动时生效。 |
+| 退出 | 点击主窗口 × 或按 `Alt+F4` 立即关闭窗口并断电。已写入系统盘的数据会保留，未保存或尚未写入磁盘的更改可能丢失。重要操作后建议先在 Debian 中运行 `sync`。 |
 
-默认使用 1 个虚拟 CPU、512 MiB 内存和用户态 NAT。随包提供的 Debian 磁盘容量为 4 GiB。在设置窗「虚拟硬件」中可调整 CPU 数、内存，或开启优先使用 WHPX（不可用时 QEMU 自动回退到 TCG）。 [WHPX 文档](https://www.qemu.org/docs/master/system/whpx.html)
+默认使用 1 个虚拟 CPU、512 MiB 内存、4 GiB 系统盘和用户态 NAT。在「虚拟硬件」中可以开启优先使用 WHPX，不可用时自动回退到 TCG。 [WHPX 文档](https://www.qemu.org/docs/master/system/whpx.html)
 
-### 镜像、图形屏与 ISO 安装
+## 重装 Debian
 
-在设置窗「虚拟机」页面可直接完成全部镜像管理，无需手动编辑任何文本配置：
+在「设置 → 常规」点击「重装…」，确认「清空并重装」后会结束当前会话，恢复内置 Debian 13 和应用默认设置，然后自动启动。Debian 启动失败时也可以打开设置重装。
 
-1. **切换磁盘或重置系统**：通过文件选择器指定任意 QCOW2 工作磁盘；停机状态下可一键「重置系统」，下次启动将从内置 Debian 镜像重新初始化。
-2. **终端 / 图形屏模式**：内置 Debian 使用 `终端 (hvc0)`；安装其他 Linux / 图形系统时可切换为 `图形屏 (VGA)`，通过内置本地回环 RFB/VNC 客户端在同一窗口内直接显示，顶栏自动提供 `Ctrl+Alt+Del`。
-3. **ISO 全新安装或恢复**：选择安装 ISO 并设定新盘容量（默认 16 GiB），点击「从 ISO 安装启动」即在 `data/` 下新建 QCOW2 磁盘并引导安装器；安装器重启、BIOS 首次从新盘启动后，Kapsel 会自动将新盘保存为当前工作磁盘。
+**重装会清空虚拟机内的文件和已安装的软件，无法撤销。** 如需完整备份，先退出 Kapsel，再将 `data/system.qcow2` 复制到其他目录。
 
-### 日志
+- 首次启动和重装均从 `images/debian.qcow2` 创建临时副本。便携包会校验副本的 SHA-256，通过后才会替换系统盘。校验失败时，请从同一版本的原始 ZIP 重新解压内置文件。
+- 重装会重置 `data/config.ini`，保留运行日志。升级时沿用 `data/system.qcow2`，忽略旧配置中的虚拟机名称、显示方式和自选磁盘路径。其他路径的磁盘文件不会被修改。
 
-`data/logs/kapsel.log` 记录带 UTC 时间的会话事件，达到 1 MiB 后在下次启动时轮换；`data/logs/qemu.log` 保存 QEMU 输出；`data/logs/firmware.log` 记录当次 BIOS 启动结果。所有日志均可直接在设置窗「运行日志」中按级别着色浏览、刷新或一键复制。
+## 运行日志
 
-| 级别 | 记录内容 |
-| --- | --- |
-| `INFO` | 启动、磁盘准备、关机/重启请求和正常退出 |
-| `WARN` | 关机超时、请求失败和手动强制关闭 |
-| `ERROR` | 启动、控制连接和进程异常，附错误码 |
-| `DEBUG` | 虚拟硬件和请求的加速模式等排障信息，可在设置中启用 |
+「设置 → 运行日志」可以查看、刷新和复制日志。`data/logs/kapsel.log` 记录启动、重装和退出事件，达到 1 MiB 后在下次启动时轮换。`qemu.log` 保存 QEMU 输出，`firmware.log` 记录 BIOS 启动结果。
 
 ## 源码构建
 
@@ -57,14 +51,14 @@ python3 tools/package.py --qemu-runtime "$build_root/runtime" \
 | 路径 | 职责 |
 | --- | --- |
 | `src/app/` | 统一暗色主窗口、极简标题栏、GDI+ 抗锯齿主题与统一内置配置 |
-| `src/views/` | 支持自动重排的原生 `libvterm` 终端、内置 RFB 图形屏、空状态页与自绘暗色设置/日志窗 |
-| `src/virtualization/` | QEMU 无头进程、命名管道终端/QMP、回环 VNC 与关机状态机 |
+| `src/views/` | 支持自动重排的原生 `libvterm` 终端、启动失败页、设置和日志窗 |
+| `src/virtualization/` | Debian 系统盘初始化与校验、QEMU 进程、命名管道终端和 QMP |
 | `src/diagnostics/` | 日志格式、级别和轮换 |
 | `images/debian/` | Debian 软件包和启动配置 |
 | `third_party/qemu/` | QEMU 版本锁、精简设备清单与后端补丁 |
 | `packaging/windows/` | Windows 工具链和应用资源 |
 | `tools/`、`tests/` | 构建、打包、验收和发布 |
 
-GitHub Actions 从源码构建 QEMU，在临时写入层验证 Debian 启动、持久化和 NAT，再在 Windows 检查解压后的便携包。通过检查的 `main` 构建会发布 ZIP、QEMU 源码归档和 SHA-256 校验文件。
+GitHub Actions 从源码构建 QEMU，在临时写入层验证 Debian 启动、持久化和 NAT，再在 Windows 验证便携包的启动、关窗退出和重装流程。通过检查的 `main` 构建会发布 ZIP、QEMU 源码归档和 SHA-256 校验文件。
 
-QEMU 11.1.3 运行时保留 Q35、VirtIO、NAT、VNC 和 BIOS 安装所需设备。内置镜像的 `/usr/share/doc/` 保留上游版权说明，`images/debian.packages` 记录软件包与源码包版本。 [QEMU](https://www.qemu.org/) · [Debian 源码归档](https://snapshot.debian.org/)
+QEMU 11.1.3 运行时使用 Q35、VirtIO、NAT 和 BIOS。内置镜像的 `/usr/share/doc/` 保留上游版权说明，`images/debian.packages` 记录软件包与源码包版本。 [QEMU](https://www.qemu.org/) · [Debian 源码归档](https://snapshot.debian.org/)

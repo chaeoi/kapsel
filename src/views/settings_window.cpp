@@ -1,7 +1,6 @@
 #include "settings_window.h"
 #include "version.h"
 
-#include <commdlg.h>
 #include <dwmapi.h>
 #include <windowsx.h>
 #include <algorithm>
@@ -9,19 +8,10 @@
 
 namespace {
 constexpr const wchar_t* log_files[3] = {L"kapsel.log", L"qemu.log", L"firmware.log"};
-constexpr UINT id_name_edit = 301;
-
-bool file_present(const std::wstring& path)
-{
-    if (path.empty()) return false;
-    const DWORD attr = GetFileAttributesW(path.c_str());
-    return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
-}
 }
 
-SettingsWindow::SettingsWindow(HWND owner, unsigned dpi, std::wstring directory,
-                               std::wstring log_folder, Callbacks callbacks)
-    : owner_(owner), directory_(std::move(directory)), log_folder_(std::move(log_folder)),
+SettingsWindow::SettingsWindow(HWND owner, unsigned dpi, std::wstring log_folder, Callbacks callbacks)
+    : owner_(owner), log_folder_(std::move(log_folder)),
       callbacks_(std::move(callbacks)), dpi_(dpi ? dpi : 96), host_(detect_host_hardware())
 {
     const HINSTANCE inst = GetModuleHandleW(nullptr);
@@ -37,7 +27,6 @@ SettingsWindow::SettingsWindow(HWND owner, unsigned dpi, std::wstring directory,
         RegisterClassExW(&cls);
         registered = true;
     }
-    edit_brush_ = CreateSolidBrush(theme::canvas_bg);
     rebuild_fonts();
 
     const int w = theme::scale(dpi_, 704);
@@ -54,22 +43,12 @@ SettingsWindow::SettingsWindow(HWND owner, unsigned dpi, std::wstring directory,
         DwmSetWindowAttribute(window_, 34, &border, sizeof(border));
         const MARGINS margins{0, 0, 1, 0};
         DwmExtendFrameIntoClientArea(window_, &margins);
-
-        name_edit_ = CreateWindowExW(0, L"EDIT", L"",
-            WS_CHILD | ES_AUTOHSCROLL | ES_LEFT,
-            0, 0, 100, 22, window_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(id_name_edit)),
-            inst, nullptr);
-        if (name_edit_) {
-            SendMessageW(name_edit_, WM_SETFONT, reinterpret_cast<WPARAM>(font_label_), TRUE);
-            SendMessageW(name_edit_, EM_SETLIMITTEXT, 80, 0);
-        }
     }
 }
 
 SettingsWindow::~SettingsWindow()
 {
     if (window_ && IsWindow(window_)) DestroyWindow(window_);
-    if (edit_brush_) DeleteObject(edit_brush_);
     if (font_title_) DeleteObject(font_title_);
     if (font_nav_) DeleteObject(font_nav_);
     if (font_h2_) DeleteObject(font_h2_);
@@ -97,10 +76,6 @@ void SettingsWindow::rebuild_fonts()
     font_val_   = theme::make_mono_font(dpi_, 9, FW_SEMIBOLD);
     font_mono_  = theme::make_mono_font(dpi_, 8, FW_NORMAL);
     log_line_h_ = theme::scale(dpi_, 18);
-
-    if (name_edit_) {
-        SendMessageW(name_edit_, WM_SETFONT, reinterpret_cast<WPARAM>(font_label_), TRUE);
-    }
 }
 
 void SettingsWindow::set_dpi(unsigned dpi)
@@ -110,48 +85,14 @@ void SettingsWindow::set_dpi(unsigned dpi)
     if (window_) {
         SetWindowPos(window_, nullptr, 0, 0, theme::scale(dpi_, 704), theme::scale(dpi_, 476),
                      SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-        position_name_edit();
         InvalidateRect(window_, nullptr, FALSE);
     }
-}
-
-void SettingsWindow::sync_name_edit()
-{
-    if (!name_edit_) return;
-    wchar_t cur[128]{};
-    GetWindowTextW(name_edit_, cur, 128);
-    if (config_.name != cur) {
-        updating_edit_ = true;
-        SetWindowTextW(name_edit_, config_.name.c_str());
-        updating_edit_ = false;
-    }
-}
-
-void SettingsWindow::position_name_edit()
-{
-    if (!name_edit_ || !window_) return;
-    if (page_ != Page::Vm) {
-        ShowWindow(name_edit_, SW_HIDE);
-        return;
-    }
-    RECT client{};
-    GetClientRect(window_, &client);
-    const auto s = [&](int v) { return theme::scale(dpi_, v); };
-    const int hdr_h = s(40);
-    const int x1 = client.right - s(26);
-    const int ew = s(220);
-    const int eh = s(20);
-    const int ey = hdr_h + s(22) + s(40) + s(11);
-    MoveWindow(name_edit_, x1 - ew + s(8), ey, ew - s(16), eh, TRUE);
-    ShowWindow(name_edit_, SW_SHOW);
 }
 
 void SettingsWindow::set_state(const AppConfig& config, bool vm_running)
 {
     config_ = config;
     vm_running_ = vm_running;
-    if (vm_running_) confirm_reset_ = false;
-    sync_name_edit();
     if (window_ && IsWindowVisible(window_))
         InvalidateRect(window_, nullptr, FALSE);
 }
@@ -184,11 +125,11 @@ void SettingsWindow::show(Page page)
     if (!window_) return;
     const bool was_visible = IsWindowVisible(window_) != 0;
     page_ = page;
+    saved_hint_ = false;
+    save_failed_ = false;
     copied_hint_ = false;
-    confirm_reset_ = false;
+    confirm_reinstall_ = false;
     if (page_ == Page::Logs) load_log_file();
-    sync_name_edit();
-    position_name_edit();
     if (!was_visible) center_over_owner();
     ShowWindow(window_, SW_SHOW);
     SetForegroundWindow(window_);
@@ -199,25 +140,9 @@ void SettingsWindow::show(Page page)
 void SettingsWindow::hide()
 {
     if (!window_ || !IsWindowVisible(window_)) return;
-    confirm_reset_ = false;
+    confirm_reinstall_ = false;
     ShowWindow(window_, SW_HIDE);
     if (callbacks_.on_closed) callbacks_.on_closed();
-}
-
-std::wstring SettingsWindow::browse_file(const wchar_t* filter, const wchar_t* title)
-{
-    wchar_t buf[32768]{};
-    OPENFILENAMEW ofn{};
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = window_;
-    ofn.lpstrFilter = filter;
-    ofn.lpstrFile = buf;
-    ofn.nMaxFile = 32768;
-    ofn.lpstrInitialDir = directory_.c_str();
-    ofn.lpstrTitle = title;
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-    if (!GetOpenFileNameW(&ofn)) return {};
-    return portable_display_path(directory_, buf);
 }
 
 void SettingsWindow::load_log_file()
@@ -300,29 +225,24 @@ SettingsWindow::Ctrl SettingsWindow::hit_test(POINT pt) const
 void SettingsWindow::activate(Ctrl id)
 {
     copied_hint_ = false;
-    if (id != ResetDisk) confirm_reset_ = false;
+    const bool confirmed = confirm_reinstall_ && id == ConfirmReinstall;
+    confirm_reinstall_ = false;
 
     switch (id) {
     case BtnClose:     hide(); return;
-    case NavVm:        page_ = Page::Vm; position_name_edit(); InvalidateRect(window_, nullptr, FALSE); return;
-    case NavHardware:  page_ = Page::Hardware; position_name_edit(); InvalidateRect(window_, nullptr, FALSE); return;
-    case NavTerminal:  page_ = Page::Terminal; position_name_edit(); InvalidateRect(window_, nullptr, FALSE); return;
-    case NavLogs:      page_ = Page::Logs; position_name_edit(); load_log_file(); InvalidateRect(window_, nullptr, FALSE); return;
+    case NavGeneral:   page_ = Page::General; InvalidateRect(window_, nullptr, FALSE); return;
+    case NavHardware:  page_ = Page::Hardware; InvalidateRect(window_, nullptr, FALSE); return;
+    case NavLogs:      page_ = Page::Logs; load_log_file(); InvalidateRect(window_, nullptr, FALSE); return;
     case OpenDataDir:  if (callbacks_.on_open_data_folder) callbacks_.on_open_data_folder(); return;
-    case StartIso:
-        hide();
-        if (callbacks_.on_start_iso) callbacks_.on_start_iso();
+    case Reinstall:
+    case CancelReinstall:
+        confirm_reinstall_ = id == Reinstall;
+        InvalidateRect(window_, nullptr, FALSE);
         return;
-    case ResetDisk:
-        if (!vm_running_) {
-            if (!confirm_reset_) {
-                confirm_reset_ = true;
-                InvalidateRect(window_, nullptr, FALSE);
-            } else {
-                confirm_reset_ = false;
-                if (callbacks_.on_reset_disk) callbacks_.on_reset_disk();
-                InvalidateRect(window_, nullptr, FALSE);
-            }
+    case ConfirmReinstall:
+        if (confirmed && callbacks_.on_reinstall) {
+            hide();
+            callbacks_.on_reinstall();
         }
         return;
     case LogFile0:     log_file_ = 0; load_log_file(); InvalidateRect(window_, nullptr, FALSE); return;
@@ -337,27 +257,6 @@ void SettingsWindow::activate(Ctrl id)
     AppConfig next = config_;
     bool changed = false;
     switch (id) {
-    case DispTerminal: changed = !next.terminal; next.terminal = true; break;
-    case DispScreen:   changed = next.terminal; next.terminal = false; break;
-    case PickDisk: {
-        const auto picked = browse_file(L"QCOW2 虚拟磁盘 (*.qcow2)\0*.qcow2\0所有文件 (*.*)\0*.*\0", L"选择工作磁盘");
-        if (!picked.empty() && picked != next.disk) { next.disk = picked; changed = true; }
-        break;
-    }
-    case PickIso: {
-        const auto picked = browse_file(L"ISO 镜像 (*.iso)\0*.iso\0所有文件 (*.*)\0*.*\0", L"选择安装 / 恢复 ISO");
-        if (!picked.empty() && picked != next.iso) { next.iso = picked; changed = true; }
-        break;
-    }
-    case ClearIso:
-        if (!next.iso.empty()) { next.iso.clear(); changed = true; }
-        break;
-    case GibMinus:
-        if (next.disk_gib > 4) { next.disk_gib = next.disk_gib > 16 ? next.disk_gib - 8 : next.disk_gib - 4; changed = true; }
-        break;
-    case GibPlus:
-        if (next.disk_gib < 2048) { next.disk_gib = std::min(2048u, next.disk_gib + 8u); changed = true; }
-        break;
     case CpuMinus:    if (next.cpus > 1) { --next.cpus; changed = true; } break;
     case CpuPlus:     if (next.cpus < 64) { ++next.cpus; changed = true; } break;
     case Mem512:      changed = next.memory_mib != 512; next.memory_mib = 512; break;
@@ -375,152 +274,9 @@ void SettingsWindow::activate(Ctrl id)
 
     if (changed) {
         config_ = next;
-        saved_hint_ = true;
-        if (callbacks_.on_change) callbacks_.on_change(config_);
+        saved_hint_ = callbacks_.on_change && callbacks_.on_change(config_);
+        save_failed_ = !saved_hint_;
         InvalidateRect(window_, nullptr, FALSE);
-    }
-}
-
-void SettingsWindow::paint_vm(HDC dc, const RECT& pane)
-{
-    const auto s = [&](int v) { return theme::scale(dpi_, v); };
-    const int x0 = pane.left + s(26);
-    const int x1 = pane.right - s(26);
-    int y = pane.top + s(22);
-
-    auto draw_small_btn = [&](Ctrl id, const RECT& r, const wchar_t* text, bool accent_btn = false, bool danger_btn = false) {
-        boxes_.push_back({id, r});
-        const bool hov = hover_ == id;
-        const bool prs = pressed_ == id;
-        const COLORREF bg = accent_btn ? (prs ? theme::accent_press : hov ? theme::accent_hover : theme::accent) :
-                            danger_btn ? (prs ? theme::danger_border : hov ? theme::danger_hover : theme::danger_bg) :
-                            prs ? theme::active_bg : hov ? theme::hover_bg : theme::surface_bg;
-        const COLORREF bd = accent_btn ? bg :
-                            danger_btn ? theme::danger_border :
-                            (hov || prs) ? theme::border_strong : theme::border_subtle;
-        const COLORREF fg = accent_btn ? theme::accent_ink :
-                            danger_btn ? theme::danger_text : theme::text_primary;
-        theme::draw_round_rect(dc, r, bg, bd, s(6));
-        theme::draw_text(dc, text, r, font_desc_, fg, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-    };
-
-    theme::draw_text(dc, L"虚拟机", {x0, y, x0 + s(160), y + s(24)}, font_h2_, theme::text_primary);
-    if (vm_running_) {
-        RECT pill{x1 - s(118), y + s(1), x1, y + s(23)};
-        theme::draw_round_rect(dc, pill, theme::banner_warn_bg, theme::banner_warn_border, s(11));
-        theme::draw_text(dc, L"磁盘变更下次生效", pill, font_desc_, theme::status_warn,
-                         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-    }
-    y += s(40);
-
-    // Row 1: VM Name (surrounds native dark EDIT control)
-    {
-        const int rh = s(46);
-        theme::draw_text(dc, L"虚拟机名称", {x0, y + s(4), x0 + s(160), y + s(22)}, font_label_, theme::text_primary);
-        theme::draw_text(dc, L"显示于主窗口标题栏", {x0, y + s(24), x0 + s(180), y + s(40)}, font_desc_, theme::text_muted);
-
-        const int ew = s(220);
-        RECT box{x1 - ew, y + s(6), x1, y + s(36)};
-        theme::draw_round_rect(dc, box, theme::canvas_bg, theme::border_strong, s(7));
-        y += rh + s(6);
-    }
-    theme::draw_hline(dc, x0, x1, y, theme::border_subtle);
-    y += s(12);
-
-    // Row 2: Display Mode (Terminal vs Screen)
-    {
-        const int rh = s(46);
-        theme::draw_text(dc, L"显示模式", {x0, y + s(4), x0 + s(200), y + s(22)}, font_label_, theme::text_primary);
-        theme::draw_text(dc, L"内置 Debian 使用 VirtIO 终端，图形系统选图形屏",
-                         {x0, y + s(24), x1 - s(230), y + s(42)}, font_desc_, theme::text_muted);
-
-        const int sw = s(220);
-        const int sh = s(30);
-        const int sy = y + (rh - sh) / 2;
-        RECT track{x1 - sw, sy, x1, sy + sh};
-        theme::draw_round_rect(dc, track, theme::canvas_bg, theme::border_subtle, s(7));
-        const int half = (sw - s(6)) / 2;
-        RECT r_term{track.left + s(3), sy + s(3), track.left + s(3) + half, sy + sh - s(3)};
-        RECT r_scr{r_term.right, sy + s(3), track.right - s(3), sy + sh - s(3)};
-        boxes_.push_back({DispTerminal, r_term});
-        boxes_.push_back({DispScreen, r_scr});
-        if (config_.terminal) {
-            theme::draw_round_rect(dc, r_term, theme::accent, theme::accent, s(5));
-        } else {
-            theme::draw_round_rect(dc, r_scr, theme::accent, theme::accent, s(5));
-        }
-        theme::draw_text(dc, L"终端 (hvc0)", r_term, font_desc_,
-                         config_.terminal ? theme::accent_ink : theme::text_secondary,
-                         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-        theme::draw_text(dc, L"图形屏 (VGA)", r_scr, font_desc_,
-                         !config_.terminal ? theme::accent_ink : theme::text_secondary,
-                         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-        y += rh + s(8);
-    }
-    theme::draw_hline(dc, x0, x1, y, theme::border_subtle);
-    y += s(12);
-
-    // Row 3: Working Disk (QCOW2)
-    {
-        const int rh = s(50);
-        const std::wstring disk_disp = config_.disk.empty() ? L"未设置" : config_.disk;
-        theme::draw_text(dc, L"工作磁盘 (QCOW2)", {x0, y + s(4), x1 - s(160), y + s(22)}, font_label_, theme::text_primary);
-        theme::draw_text(dc, disk_disp.c_str(), {x0, y + s(24), x1 - s(164), y + s(42)}, font_mono_, theme::text_muted);
-
-        const int bh = s(28);
-        const int by = y + (rh - bh) / 2;
-        int rx = x1;
-        const bool can_reset = !vm_running_ && file_present(resolve_media_path(directory_, config_.seed));
-        if (can_reset) {
-            const int rw = s(confirm_reset_ ? 84 : 68);
-            draw_small_btn(ResetDisk, {rx - rw, by, rx, by + bh},
-                           confirm_reset_ ? L"确认重置?" : L"重置系统", false, confirm_reset_);
-            rx -= rw + s(6);
-        }
-        draw_small_btn(PickDisk, {rx - s(66), by, rx, by + bh}, L"选择…");
-        y += rh + s(8);
-    }
-    theme::draw_hline(dc, x0, x1, y, theme::border_subtle);
-    y += s(12);
-
-    // Row 4: Installer / Recovery ISO + New disk size + Boot ISO button
-    {
-        const bool has_iso = !config_.iso.empty();
-        const bool iso_ok = has_iso && file_present(resolve_media_path(directory_, config_.iso));
-        theme::draw_text(dc, L"安装 / 恢复 ISO", {x0, y + s(4), x1 - s(160), y + s(22)}, font_label_, theme::text_primary);
-        const std::wstring iso_disp = has_iso ? config_.iso : L"未选择（仅在全新安装或系统恢复时需要）";
-        theme::draw_text(dc, iso_disp.c_str(), {x0, y + s(24), x1 - s(156), y + s(42)},
-                         has_iso ? font_mono_ : font_desc_, theme::text_muted);
-
-        const int bh = s(28);
-        const int by = y + s(8);
-        int rx = x1;
-        if (has_iso) {
-            draw_small_btn(ClearIso, {rx - s(54), by, rx, by + bh}, L"清除");
-            rx -= s(60);
-        }
-        draw_small_btn(PickIso, {rx - s(66), by, rx, by + bh}, L"选择…");
-        y += s(52);
-
-        // New installation disk capacity + Launch ISO button
-        theme::draw_text(dc, L"ISO 新建磁盘容量", {x0, y, x0 + s(130), y + s(28)}, font_desc_, theme::text_secondary);
-        const int bw = s(24);
-        RECT mrc{x0 + s(134), y + s(2), x0 + s(134) + bw, y + s(2) + bw};
-        RECT vrc{mrc.right, y + s(2), mrc.right + s(62), y + s(2) + bw};
-        RECT prc{vrc.right, y + s(2), vrc.right + bw, y + s(2) + bw};
-        boxes_.push_back({GibMinus, mrc});
-        boxes_.push_back({GibPlus, prc});
-        theme::draw_round_rect(dc, mrc, hover_ == GibMinus ? theme::hover_bg : theme::surface_bg, theme::border_subtle, s(5));
-        theme::draw_icon(dc, theme::Icon::Minus, mrc, theme::text_primary, dpi_);
-        const std::wstring gtxt = std::to_wstring(config_.disk_gib) + L" GiB";
-        theme::draw_text(dc, gtxt.c_str(), vrc, font_val_, theme::text_primary,
-                         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-        theme::draw_round_rect(dc, prc, hover_ == GibPlus ? theme::hover_bg : theme::surface_bg, theme::border_subtle, s(5));
-        theme::draw_icon(dc, theme::Icon::Plus, prc, theme::text_primary, dpi_);
-
-        if (iso_ok && !vm_running_) {
-            draw_small_btn(StartIso, {x1 - s(132), y, x1, y + s(28)}, L"从 ISO 安装启动", true);
-        }
     }
 }
 
@@ -629,7 +385,7 @@ void SettingsWindow::paint_hardware(HDC dc, const RECT& pane)
     }
 }
 
-void SettingsWindow::paint_terminal(HDC dc, const RECT& pane)
+void SettingsWindow::paint_general(HDC dc, const RECT& pane)
 {
     const auto s = [&](int v) { return theme::scale(dpi_, v); };
     const int x0 = pane.left + s(26);
@@ -646,14 +402,14 @@ void SettingsWindow::paint_terminal(HDC dc, const RECT& pane)
         theme::draw_icon(dc, icon, r, theme::text_primary, dpi_);
     };
 
-    theme::draw_text(dc, L"终端与维护", {x0, y, x1, y + s(24)}, font_h2_, theme::text_primary);
+    theme::draw_text(dc, L"常规", {x0, y, x1, y + s(24)}, font_h2_, theme::text_primary);
     y += s(40);
 
     // Row 1: Font size
     {
         const int rh = s(56);
         theme::draw_text(dc, L"终端字体大小", {x0, y + s(6), x1 - s(150), y + s(26)}, font_label_, theme::text_primary);
-        theme::draw_text(dc, L"实时生效并自动重排文字 · 支持 Ctrl+= / Ctrl+- / Ctrl+0",
+        theme::draw_text(dc, L"Ctrl+= 放大，Ctrl+- 缩小，Ctrl+0 恢复默认字号",
                          {x0, y + s(28), x1 - s(150), y + s(46)}, font_desc_, theme::text_muted);
         const int bw = s(28);
         const int cy = y + (rh - bw) / 2;
@@ -673,9 +429,9 @@ void SettingsWindow::paint_terminal(HDC dc, const RECT& pane)
     // Row 2: Debug log toggle
     {
         const int rh = s(56);
-        theme::draw_text(dc, L"记录调试日志 (DEBUG)", {x0, y + s(6), x1 - s(64), y + s(26)},
+        theme::draw_text(dc, L"调试日志", {x0, y + s(6), x1 - s(64), y + s(26)},
                          font_label_, theme::text_primary);
-        theme::draw_text(dc, L"在 data/logs/kapsel.log 中记录虚拟硬件与加速模式排障信息",
+        theme::draw_text(dc, L"下次启动时记录虚拟硬件和加速模式",
                          {x0, y + s(28), x1 - s(64), y + s(46)}, font_desc_, theme::text_muted);
         const int tw = s(42);
         const int th = s(23);
@@ -690,8 +446,8 @@ void SettingsWindow::paint_terminal(HDC dc, const RECT& pane)
     // Row 3: Data folder
     {
         const int rh = s(48);
-        theme::draw_text(dc, L"数据与磁盘目录", {x0, y + s(4), x1 - s(140), y + s(22)}, font_label_, theme::text_primary);
-        theme::draw_text(dc, L"管理虚拟磁盘备份与会话日志文件（data/）",
+        theme::draw_text(dc, L"数据目录", {x0, y + s(4), x1 - s(140), y + s(22)}, font_label_, theme::text_primary);
+        theme::draw_text(dc, L"存放系统盘、设置和运行日志",
                          {x0, y + s(24), x1 - s(140), y + s(42)}, font_desc_, theme::text_muted);
         RECT btn{x1 - s(112), y + (rh - s(32)) / 2, x1, y + (rh + s(32)) / 2};
         boxes_.push_back({OpenDataDir, btn});
@@ -704,6 +460,35 @@ void SettingsWindow::paint_terminal(HDC dc, const RECT& pane)
                          hov ? theme::text_primary : theme::text_secondary, dpi_);
         theme::draw_text(dc, L"打开目录", {btn.left + s(32), btn.top, btn.right - s(8), btn.bottom},
                          font_desc_, theme::text_primary);
+        y += rh + s(16);
+    }
+    theme::draw_hline(dc, x0, x1, y, theme::border_subtle);
+    y += s(18);
+
+    const auto button = [&](Ctrl id, int right, int top, const wchar_t* text, bool danger) {
+        const RECT r{right - s(112), top, right, top + s(32)};
+        boxes_.push_back({id, r});
+        const bool hov = hover_ == id;
+        const bool prs = pressed_ == id;
+        const COLORREF bg = danger ? (prs ? theme::danger_border : hov ? theme::danger_hover : theme::danger_bg)
+                                   : (prs ? theme::active_bg : hov ? theme::hover_bg : theme::surface_bg);
+        theme::draw_round_rect(dc, r, bg, danger ? theme::danger_border : theme::border_strong, s(7));
+        theme::draw_text(dc, text, r, font_label_, danger ? theme::danger_text : theme::text_primary,
+                         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    };
+    if (confirm_reinstall_) {
+        theme::draw_text(dc, L"确认重装 Debian 13？", {x0, y, x1, y + s(22)}, font_label_, theme::danger_text);
+        theme::draw_text(dc, L"将清空虚拟机内的全部文件和软件，恢复默认设置。此操作无法撤销。",
+                         {x0, y + s(26), x1, y + s(46)}, font_label_, theme::text_secondary);
+        theme::draw_text(dc, L"请先备份重要文件。重装完成后，Debian 会自动启动。",
+                         {x0, y + s(48), x1, y + s(68)}, font_label_, theme::text_secondary);
+        button(CancelReinstall, x1 - s(122), y + s(84), L"取消", false);
+        button(ConfirmReinstall, x1, y + s(84), L"清空并重装", true);
+    } else {
+        theme::draw_text(dc, L"重装 Debian 13", {x0, y, x1 - s(128), y + s(22)}, font_label_, theme::text_primary);
+        theme::draw_text(dc, L"清空虚拟机内的数据和软件，恢复初始设置",
+                         {x0, y + s(24), x1 - s(128), y + s(44)}, font_desc_, theme::text_muted);
+        button(Reinstall, x1, y + s(6), L"重装…", true);
     }
 }
 
@@ -813,6 +598,9 @@ void SettingsWindow::paint()
             theme::draw_text(dc, L"已复制到剪贴板", {s(120), 0, client.right - s(56), hdr_h},
                              font_desc_, theme::status_ok,
                              DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        } else if (save_failed_) {
+            theme::draw_text(dc, L"无法保存设置，请检查 data 目录权限", {s(120), 0, client.right - s(56), hdr_h},
+                             font_desc_, theme::status_err, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
         } else if (saved_hint_) {
             theme::draw_text(dc, L"已自动保存", {s(120), 0, client.right - s(56), hdr_h},
                              font_desc_, theme::text_muted,
@@ -828,9 +616,8 @@ void SettingsWindow::paint()
                          (hover_ == BtnClose || pressed_ == BtnClose) ? RGB(255, 255, 255) : theme::text_secondary, dpi_);
 
         const struct { Ctrl id; Page p; theme::Icon icon; const wchar_t* label; } navs[] = {
-            {NavVm,       Page::Vm,       theme::Icon::Disc,     L"虚拟机"},
+            {NavGeneral,  Page::General,  theme::Icon::Terminal, L"常规"},
             {NavHardware, Page::Hardware, theme::Icon::Cpu,      L"虚拟硬件"},
-            {NavTerminal, Page::Terminal, theme::Icon::Terminal, L"终端与维护"},
             {NavLogs,     Page::Logs,     theme::Icon::Logs,     L"运行日志"},
         };
         int ny = hdr_h + s(14);
@@ -855,9 +642,8 @@ void SettingsWindow::paint()
                          font_desc_, theme::text_muted);
 
         RECT pane{side_w + 1, hdr_h, client.right, client.bottom};
-        if (page_ == Page::Vm) paint_vm(dc, pane);
+        if (page_ == Page::General) paint_general(dc, pane);
         else if (page_ == Page::Hardware) paint_hardware(dc, pane);
-        else if (page_ == Page::Terminal) paint_terminal(dc, pane);
         else paint_logs(dc, pane);
 
         theme::draw_hline(dc, 0, client.right, 0, theme::border_strong);
@@ -886,26 +672,6 @@ LRESULT SettingsWindow::handle(UINT message, WPARAM wp, LPARAM lp)
     case WM_NCCALCSIZE: return 0;
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: paint(); return 0;
-    case WM_CTLCOLOREDIT: {
-        HDC edc = reinterpret_cast<HDC>(wp);
-        SetTextColor(edc, theme::text_primary);
-        SetBkColor(edc, theme::canvas_bg);
-        return reinterpret_cast<LRESULT>(edit_brush_);
-    }
-    case WM_COMMAND:
-        if (LOWORD(wp) == id_name_edit && HIWORD(wp) == EN_CHANGE && !updating_edit_ && name_edit_) {
-            wchar_t buf[128]{};
-            GetWindowTextW(name_edit_, buf, 128);
-            std::wstring val(buf);
-            if (!val.empty() && val != config_.name) {
-                config_.name = std::move(val);
-                saved_hint_ = true;
-                if (callbacks_.on_change) callbacks_.on_change(config_);
-                InvalidateRect(window_, nullptr, FALSE);
-            }
-            return 0;
-        }
-        break;
     case WM_NCHITTEST: {
         POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
         ScreenToClient(window_, &pt);
@@ -952,8 +718,8 @@ LRESULT SettingsWindow::handle(UINT message, WPARAM wp, LPARAM lp)
             pressed_ = hit;
             SetCapture(window_);
             InvalidateRect(window_, nullptr, FALSE);
-        } else if (confirm_reset_) {
-            confirm_reset_ = false;
+        } else if (confirm_reinstall_) {
+            confirm_reinstall_ = false;
             InvalidateRect(window_, nullptr, FALSE);
         }
         return 0;
@@ -975,7 +741,11 @@ LRESULT SettingsWindow::handle(UINT message, WPARAM wp, LPARAM lp)
         }
         return 0;
     case WM_KEYDOWN:
-        if (wp == VK_ESCAPE) { hide(); return 0; }
+        if (wp == VK_ESCAPE) {
+            if (confirm_reinstall_) activate(CancelReinstall);
+            else hide();
+            return 0;
+        }
         if (page_ == Page::Logs) {
             if (wp == VK_F5) { load_log_file(); InvalidateRect(window_, nullptr, FALSE); return 0; }
             if (wp == VK_PRIOR) { log_scroll_ = std::max(0, log_scroll_ - 12); InvalidateRect(window_, nullptr, FALSE); return 0; }

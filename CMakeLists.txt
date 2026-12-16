@@ -11,6 +11,7 @@ if(KAPSEL_VERSION MATCHES "^([0-9]+)\\.([0-9]+)\\.([0-9]+)$")
 else()
     set(KAPSEL_FILE_VERSION "0,0,0,0")
 endif()
+set(KAPSEL_DEBIAN_SHA256 "" CACHE STRING "SHA-256 of the bundled Debian disk")
 configure_file(packaging/windows/version.h.in generated/version.h @ONLY)
 configure_file(packaging/windows/kapsel.manifest generated/kapsel.manifest COPYONLY)
 
@@ -45,17 +46,15 @@ add_executable(Kapsel WIN32
     src/views/empty_view.cpp
     src/views/settings_window.cpp
     src/views/terminal_view.cpp
-    src/views/screen_view.cpp
     src/diagnostics/session_log.cpp
     src/virtualization/qmp_client.cpp
-    src/virtualization/vnc_client.cpp
     src/virtualization/vm_session.cpp
     packaging/windows/kapsel.rc)
 target_compile_features(Kapsel PRIVATE cxx_std_17)
 target_compile_definitions(Kapsel PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX
     _WIN32_WINNT=0x0A00)
 target_include_directories(Kapsel PRIVATE src ${CMAKE_CURRENT_BINARY_DIR}/generated)
-target_link_libraries(Kapsel PRIVATE vterm ws2_32 imm32 comdlg32 dwmapi comctl32 gdi32 gdiplus shell32 advapi32 bcrypt)
+target_link_libraries(Kapsel PRIVATE vterm imm32 dwmapi comctl32 gdi32 gdiplus shell32 advapi32 bcrypt)
 if(MINGW)
     target_compile_options(vterm PRIVATE -Wno-attributes)
     target_compile_options(Kapsel PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wpedantic>)

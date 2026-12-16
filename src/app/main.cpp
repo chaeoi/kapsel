@@ -21,22 +21,29 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd)
         identity *= 1099511628211ULL;
     }
     const auto window_class = L"Kapsel.Window." + std::to_wstring(identity);
-    const HANDLE instance_lock = CreateMutexW(nullptr, FALSE, (L"Local\\" + window_class).c_str());
+    const HANDLE instance_lock = CreateMutexW(nullptr, TRUE, (L"Local\\" + window_class).c_str());
     if (!instance_lock) return 1;
 
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        for (int attempt = 0; attempt < 40; ++attempt) {
-            if (HWND existing = FindWindowW(window_class.c_str(), nullptr)) {
+        // A just-closed window may still be releasing the disk in the background.
+        for (;;) {
+            HWND existing = FindWindowW(window_class.c_str(), nullptr);
+            if (existing && IsWindowVisible(existing)) {
                 DWORD pid = 0;
                 GetWindowThreadProcessId(existing, &pid);
                 if (pid) AllowSetForegroundWindow(pid);
-                PostMessageW(existing, KAPSEL_ACTIVATE_WINDOW, 0, 0);
-                break;
+                if (PostMessageW(existing, KAPSEL_ACTIVATE_WINDOW, 0, 0)) {
+                    CloseHandle(instance_lock);
+                    return 0;
+                }
             }
-            Sleep(25);
+            const DWORD result = WaitForSingleObject(instance_lock, 25);
+            if (result == WAIT_OBJECT_0 || result == WAIT_ABANDONED) break;
+            if (result == WAIT_FAILED) {
+                CloseHandle(instance_lock);
+                return 1;
+            }
         }
-        CloseHandle(instance_lock);
-        return 0;
     }
 
     theme::init_graphics();
@@ -50,6 +57,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd)
         }
     }
     theme::shutdown_graphics();
+    ReleaseMutex(instance_lock);
     CloseHandle(instance_lock);
     return result;
 }

@@ -21,10 +21,8 @@ def sha256(path):
 
 
 def package(version, runtime, image, output):
-    for path in (runtime / "qemu-system-x86_64.exe", runtime / "qemu-img.exe",
-                 runtime / "firmware" / "bios-256k.bin",
-                 runtime / "firmware" / "vgabios-stdvga.bin",
-                 runtime / "firmware" / "keymaps" / "en-us", image):
+    for path in (runtime / "qemu-system-x86_64.exe",
+                 runtime / "firmware" / "bios-256k.bin", image):
         if not path.is_file():
             raise SystemExit(f"Missing build input: {path}")
 
@@ -34,7 +32,8 @@ def package(version, runtime, image, output):
         stage = work / "Kapsel"
         configure = ["cmake", "-S", str(ROOT), "-B", str(build), "-G", "Ninja",
                      f"-DCMAKE_TOOLCHAIN_FILE={WINDOWS / 'mingw-x64.cmake'}",
-                     "-DCMAKE_BUILD_TYPE=Release", f"-DKAPSEL_VERSION={version}"]
+                     "-DCMAKE_BUILD_TYPE=Release", f"-DKAPSEL_VERSION={version}",
+                     f"-DKAPSEL_DEBIAN_SHA256={sha256(image)}"]
         subprocess.run(configure, check=True)
         subprocess.run(["cmake", "--build", build], check=True)
         subprocess.run(["cmake", "--install", build, "--prefix", stage, "--strip"], check=True)

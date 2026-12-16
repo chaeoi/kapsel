@@ -56,12 +56,9 @@ void EmptyView::set_dpi(unsigned dpi)
     InvalidateRect(window_, nullptr, FALSE);
 }
 
-void EmptyView::update(const std::wstring& directory, const AppConfig& config,
-                       bool recovery_available, const std::wstring& error_text)
+void EmptyView::update(const AppConfig& config, const std::wstring& error_text)
 {
-    directory_ = directory;
     config_ = config;
-    recovery_available_ = recovery_available;
     error_text_ = error_text;
     InvalidateRect(window_, nullptr, FALSE);
 }
@@ -103,16 +100,12 @@ void EmptyView::paint()
         }
         y += icon_sz + s(16);
 
-        theme::draw_text(dc, config_.name.empty() ? L"Kapsel" : config_.name.c_str(),
+        theme::draw_text(dc, L"Debian 13",
                          {s(24), y, cw - s(24), y + s(32)}, font_title_, theme::text_primary,
                          DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
         y += s(34);
 
-        const std::wstring disk_str = !config_.disk.empty()
-            ? portable_display_path(directory_, resolve_media_path(directory_, config_.disk))
-            : portable_display_path(directory_, resolve_media_path(directory_, config_.iso));
-        const std::wstring meta = (config_.terminal ? L"终端" : L"图形屏") +
-            std::wstring(L"  ·  ") + disk_str + L"  ·  " +
+        const std::wstring meta =
             std::to_wstring(config_.cpus) + L" vCPU · " +
             std::to_wstring(config_.memory_mib) + L" MiB · " +
             (config_.whpx ? L"WHPX" : L"TCG");
@@ -153,36 +146,14 @@ void EmptyView::paint()
                              font_btn_, theme::accent_ink);
         };
 
-        if (recovery_available_) {
-            const int w1 = s(172);
-            const int w2 = s(104);
-            const int gap = s(10);
-            const int x0 = (cw - (w1 + gap + w2)) / 2;
-
-            RECT r1{x0, y, x0 + w1, y + btn_h};
-            const int idx1 = static_cast<int>(items_.size());
-            items_.push_back({Action::StartIso, r1});
-            draw_primary_pill(r1, idx1, L"从 ISO 恢复安装");
-
-            RECT r2{r1.right + gap, y, r1.right + gap + w2, y + btn_h};
-            const int idx2 = static_cast<int>(items_.size());
-            items_.push_back({Action::StartVm, r2});
-            const COLORREF bg2 = pressed_ == idx2 ? theme::active_bg :
-                                 hover_ == idx2 ? theme::hover_bg : theme::surface_bg;
-            theme::draw_round_rect(dc, r2, bg2, theme::border_strong, btn_h / 2);
-            theme::draw_text(dc, L"重试磁盘", r2, font_sub_, theme::text_primary,
-                             DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-        } else {
-            const int bw = s(156);
-            RECT r1{(cw - bw) / 2, y, (cw + bw) / 2, y + btn_h};
-            const int idx1 = static_cast<int>(items_.size());
-            items_.push_back({Action::StartVm, r1});
-            draw_primary_pill(r1, idx1, L"启动虚拟机");
-        }
+        const int bw = s(156);
+        RECT button{(cw - bw) / 2, y, (cw + bw) / 2, y + btn_h};
+        items_.push_back({Action::StartVm, button});
+        draw_primary_pill(button, 0, has_err ? L"重新启动" : L"启动 Debian");
         y += btn_h + s(22);
 
         const struct { Action action; const wchar_t* label; int w; } links[] = {
-            {Action::OpenSettings, L"虚拟机设置", s(76)},
+            {Action::OpenSettings, L"设置", s(44)},
             {Action::OpenLogs,     L"查看日志",   s(66)},
             {Action::OpenFolder,   L"打开数据目录", s(82)},
         };
@@ -222,6 +193,13 @@ LRESULT CALLBACK EmptyView::window_proc(HWND window, UINT message, WPARAM wp, LP
 LRESULT EmptyView::handle(UINT message, WPARAM wp, LPARAM lp)
 {
     switch (message) {
+    case WM_KEYDOWN:
+        if (wp == VK_RETURN && on_action_) { on_action_(Action::StartVm); return 0; }
+        if (wp == VK_OEM_COMMA && (GetKeyState(VK_CONTROL) & 0x8000) && on_action_) {
+            on_action_(Action::OpenSettings);
+            return 0;
+        }
+        break;
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: paint(); return 0;
     case WM_MOUSEMOVE: {
@@ -247,8 +225,6 @@ LRESULT EmptyView::handle(UINT message, WPARAM wp, LPARAM lp)
             pressed_ = hit;
             SetCapture(window_);
             InvalidateRect(window_, nullptr, FALSE);
-        } else if (on_action_) {
-            on_action_(Action::BackgroundClick);
         }
         return 0;
     }

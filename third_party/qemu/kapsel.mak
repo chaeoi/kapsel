@@ -1,9 +1,9 @@
-# x86-64 with VirtIO devices and a BIOS installer console.
+# x86-64 with VirtIO storage, networking and console for Debian.
 CONFIG_Q35=y
 CONFIG_VIRTIO_PCI=y
 CONFIG_VIRTIO_BLK=y
 CONFIG_VIRTIO_NET=y
 CONFIG_VIRTIO_SERIAL=y
-CONFIG_VGA_PCI=y
+CONFIG_VGA_PCI=n
 CONFIG_ISA_DEBUG=y
 CONFIG_VMPORT=n

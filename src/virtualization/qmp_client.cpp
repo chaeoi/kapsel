@@ -18,7 +18,8 @@ HANDLE connect_vm_pipe(const std::wstring& name, HANDLE process, HANDLE cancel)
     return nullptr;
 }
 
-bool write_vm_pipe(HANDLE pipe, HANDLE cancel, const char* bytes, DWORD length)
+namespace {
+bool write_vm_pipe(HANDLE pipe, HANDLE cancel, const char* bytes, DWORD length, DWORD timeout = 1500)
 {
     if (!pipe || !length)
         return false;
@@ -30,7 +31,7 @@ bool write_vm_pipe(HANDLE pipe, HANDLE cancel, const char* bytes, DWORD length)
     bool success = WriteFile(pipe, bytes, length, &written, &io);
     if (!success && GetLastError() == ERROR_IO_PENDING) {
         const HANDLE waits[] = {io.hEvent, cancel};
-        if (WaitForMultipleObjects(2, waits, FALSE, 1500) == WAIT_OBJECT_0) {
+        if (WaitForMultipleObjects(2, waits, FALSE, timeout) == WAIT_OBJECT_0) {
             success = GetOverlappedResult(pipe, &io, &written, FALSE);
         } else {
             CancelIoEx(pipe, &io);
@@ -41,7 +42,6 @@ bool write_vm_pipe(HANDLE pipe, HANDLE cancel, const char* bytes, DWORD length)
     return success && written == length;
 }
 
-namespace {
 bool qmp_command(HANDLE pipe, HANDLE cancel, const char* request, DWORD length)
 {
     if (!write_vm_pipe(pipe, cancel, request, length)) return false;
@@ -91,32 +91,15 @@ bool initialize_qmp(HANDLE pipe, HANDLE cancel)
     return qmp_command(pipe, cancel, request, sizeof(request) - 1);
 }
 
-bool request_powerdown(HANDLE pipe, HANDLE cancel)
+bool quit_qemu(HANDLE pipe, HANDLE process)
 {
-    const char request[] = "{\"execute\":\"system_powerdown\",\"id\":2}\r\n";
-    return write_vm_pipe(pipe, cancel, request, sizeof(request) - 1);
-}
-
-bool request_reset(HANDLE pipe, HANDLE cancel)
-{
-    const char request[] = "{\"execute\":\"system_reset\",\"id\":5}\r\n";
-    return write_vm_pipe(pipe, cancel, request, sizeof(request) - 1);
+    const char request[] = "{\"execute\":\"quit\"}\r\n";
+    return write_vm_pipe(pipe, process, request, sizeof(request) - 1, 100);
 }
 
 bool resize_console(HANDLE pipe, HANDLE cancel, uint32_t size)
 {
     const auto request = "{\"execute\":\"qom-set\",\"arguments\":{\"path\":\"/chardevs/kapsel-shell\","
         "\"property\":\"console-size\",\"value\":" + std::to_string(size) + "},\"id\":3}\r\n";
-    return write_vm_pipe(pipe, cancel, request.data(), static_cast<DWORD>(request.size()));
-}
-
-bool send_ctrl_alt_del(HANDLE pipe, HANDLE cancel)
-{
-    const char request[] =
-        "{\"execute\":\"send-key\",\"arguments\":{\"keys\":["
-        "{\"type\":\"qcode\",\"data\":\"ctrl\"},"
-        "{\"type\":\"qcode\",\"data\":\"alt\"},"
-        "{\"type\":\"qcode\",\"data\":\"delete\"}"
-        "]},\"id\":4}\r\n";
-    return write_vm_pipe(pipe, cancel, request, sizeof(request) - 1);
+    return qmp_command(pipe, cancel, request.data(), static_cast<DWORD>(request.size()));
 }
