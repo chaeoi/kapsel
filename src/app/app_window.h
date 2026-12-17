@@ -4,6 +4,7 @@
 #include "app/theme.h"
 #include "views/error_view.h"
 #include "views/settings_window.h"
+#include "views/setup_window.h"
 #include "views/terminal_view.h"
 #include "virtualization/vm_session.h"
 
@@ -42,6 +43,10 @@ private:
     void start_vm(bool reinstall = false);
     void restart_vm(AfterStop action);
     void open_settings(SettingsWindow::Page page);
+    void open_setup(SetupWindow::Mode mode);
+    void on_setup_confirm(const AppConfig& config);
+    void on_setup_cancel();
+    bool disk_installed() const;
     void update_visible_view();
     void focus_active_view();
     void layout_children();
@@ -68,6 +73,8 @@ private:
     std::unique_ptr<TerminalView> terminal_;
     std::unique_ptr<ErrorView> error_view_;
     std::unique_ptr<SettingsWindow> settings_win_;
+    std::unique_ptr<SetupWindow> setup_win_;
+    SetupWindow::Mode setup_mode_ = SetupWindow::Mode::Initial;
 
     VmState state_ = VmState::Stopped;
     AfterStop after_stop_ = AfterStop::None;

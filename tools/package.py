@@ -22,8 +22,6 @@ def sha256(path):
 
 def create_installer(stage):
     guest = ROOT / "images" / "debian"
-    # This file contains QCOW2 metadata only, without an installed OS.
-    subprocess.run(["qemu-img", "create", "-f", "qcow2", stage / "empty.qcow2", "16G"], check=True)
     inputs = {"preseed.cfg": "preseed.cfg", "kapsel-setup": "setup",
               "kapsel-getty": "serial-getty.conf"}
     with tempfile.TemporaryDirectory() as work:

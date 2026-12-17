@@ -44,6 +44,7 @@ add_executable(Kapsel WIN32
     src/app/config.cpp
     src/views/error_view.cpp
     src/views/settings_window.cpp
+    src/views/setup_window.cpp
     src/views/terminal_view.cpp
     src/diagnostics/session_log.cpp
     src/virtualization/debian_installer.cpp
