@@ -7,7 +7,7 @@
 #include <cstring>
 
 namespace {
-constexpr const wchar_t* log_files[3] = {L"kapsel.log", L"qemu.log", L"firmware.log"};
+constexpr const wchar_t* log_files[4] = {L"kapsel.log", L"qemu.log", L"firmware.log", L"install.log"};
 }
 
 SettingsWindow::SettingsWindow(HWND owner, unsigned dpi, std::wstring log_folder, Callbacks callbacks)
@@ -128,7 +128,6 @@ void SettingsWindow::show(Page page)
     saved_hint_ = false;
     save_failed_ = false;
     copied_hint_ = false;
-    confirm_reinstall_ = false;
     if (page_ == Page::Logs) load_log_file();
     if (!was_visible) center_over_owner();
     ShowWindow(window_, SW_SHOW);
@@ -140,7 +139,6 @@ void SettingsWindow::show(Page page)
 void SettingsWindow::hide()
 {
     if (!window_ || !IsWindowVisible(window_)) return;
-    confirm_reinstall_ = false;
     ShowWindow(window_, SW_HIDE);
     if (callbacks_.on_closed) callbacks_.on_closed();
 }
@@ -225,8 +223,7 @@ SettingsWindow::Ctrl SettingsWindow::hit_test(POINT pt) const
 void SettingsWindow::activate(Ctrl id)
 {
     copied_hint_ = false;
-    const bool confirmed = confirm_reinstall_ && id == ConfirmReinstall;
-    confirm_reinstall_ = false;
+    const bool installing = page_ == Page::Reinstall;
 
     switch (id) {
     case BtnClose:     hide(); return;
@@ -235,34 +232,36 @@ void SettingsWindow::activate(Ctrl id)
     case NavLogs:      page_ = Page::Logs; load_log_file(); InvalidateRect(window_, nullptr, FALSE); return;
     case OpenDataDir:  if (callbacks_.on_open_data_folder) callbacks_.on_open_data_folder(); return;
     case Reinstall:
+        install_config_ = AppConfig{};
+        saved_hint_ = save_failed_ = false;
+        page_ = Page::Reinstall;
+        InvalidateRect(window_, nullptr, FALSE);
+        return;
     case CancelReinstall:
-        confirm_reinstall_ = id == Reinstall;
+        page_ = Page::General;
         InvalidateRect(window_, nullptr, FALSE);
         return;
     case ConfirmReinstall:
-        if (confirmed && callbacks_.on_reinstall) {
+        if (installing && callbacks_.on_reinstall) {
             hide();
-            callbacks_.on_reinstall();
+            callbacks_.on_reinstall(install_config_);
         }
         return;
     case LogFile0:     log_file_ = 0; load_log_file(); InvalidateRect(window_, nullptr, FALSE); return;
     case LogFile1:     log_file_ = 1; load_log_file(); InvalidateRect(window_, nullptr, FALSE); return;
     case LogFile2:     log_file_ = 2; load_log_file(); InvalidateRect(window_, nullptr, FALSE); return;
+    case LogFile3:     log_file_ = 3; load_log_file(); InvalidateRect(window_, nullptr, FALSE); return;
     case LogRefresh:   load_log_file(); InvalidateRect(window_, nullptr, FALSE); return;
     case LogCopy:      copy_logs(); return;
     case LogOpenDir:   if (callbacks_.on_open_logs_folder) callbacks_.on_open_logs_folder(); return;
     default: break;
     }
 
-    AppConfig next = config_;
+    AppConfig next = installing ? install_config_ : config_;
     bool changed = false;
     switch (id) {
     case CpuMinus:    if (next.cpus > 1) { --next.cpus; changed = true; } break;
     case CpuPlus:     if (next.cpus < 64) { ++next.cpus; changed = true; } break;
-    case Mem512:      changed = next.memory_mib != 512; next.memory_mib = 512; break;
-    case Mem1024:     changed = next.memory_mib != 1024; next.memory_mib = 1024; break;
-    case Mem2048:     changed = next.memory_mib != 2048; next.memory_mib = 2048; break;
-    case Mem4096:     changed = next.memory_mib != 4096; next.memory_mib = 4096; break;
     case MemMinus:    { const unsigned m = next.memory_mib > 512 ? next.memory_mib - 256 : 256; changed = m != next.memory_mib; next.memory_mib = m; break; }
     case MemPlus:     { const unsigned m = std::min(262144u, next.memory_mib + 256u); changed = m != next.memory_mib; next.memory_mib = m; break; }
     case WhpxToggle:  next.whpx = !next.whpx; changed = true; break;
@@ -272,7 +271,11 @@ void SettingsWindow::activate(Ctrl id)
     default: return;
     }
 
-    if (changed) {
+    if (!changed) return;
+    if (installing) {
+        install_config_ = next;
+        InvalidateRect(window_, nullptr, FALSE);
+    } else {
         config_ = next;
         saved_hint_ = callbacks_.on_change && callbacks_.on_change(config_);
         save_failed_ = !saved_hint_;
@@ -287,6 +290,8 @@ void SettingsWindow::paint_hardware(HDC dc, const RECT& pane)
     const int x1 = pane.right - s(26);
     int y = pane.top + s(22);
 
+    const bool installing = page_ == Page::Reinstall;
+    const auto& cfg = installing ? install_config_ : config_;
     auto draw_icon_btn = [&](Ctrl id, const RECT& r, theme::Icon icon) {
         boxes_.push_back({id, r});
         const bool hov = hover_ == id;
@@ -297,8 +302,14 @@ void SettingsWindow::paint_hardware(HDC dc, const RECT& pane)
         theme::draw_icon(dc, icon, r, theme::text_primary, dpi_);
     };
 
-    theme::draw_text(dc, L"虚拟硬件", {x0, y, x0 + s(160), y + s(24)}, font_h2_, theme::text_primary);
-    if (vm_running_) {
+    theme::draw_text(dc, installing ? L"重装 Debian" : L"虚拟硬件", {x0, y, x0 + s(160), y + s(24)}, font_h2_, theme::text_primary);
+    if (installing) {
+        theme::draw_text(dc, L"WHPX 加速", {x1 - s(134), y, x1 - s(52), y + s(24)},
+                         font_desc_, theme::text_secondary, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+        RECT tog{x1 - s(42), y, x1, y + s(23)};
+        boxes_.push_back({WhpxToggle, tog});
+        theme::draw_toggle(dc, tog, cfg.whpx, hover_ == WhpxToggle, dpi_);
+    } else if (vm_running_) {
         RECT pill{x1 - s(112), y + s(1), x1, y + s(23)};
         theme::draw_round_rect(dc, pill, theme::banner_warn_bg, theme::banner_warn_border, s(11));
         theme::draw_text(dc, L"下次启动生效", pill, font_desc_, theme::status_warn,
@@ -319,7 +330,7 @@ void SettingsWindow::paint_hardware(HDC dc, const RECT& pane)
         RECT val{plus.left - s(48), cy, plus.left, cy + bw};
         RECT minus{val.left - bw, cy, val.left, cy + bw};
         draw_icon_btn(CpuMinus, minus, theme::Icon::Minus);
-        theme::draw_text(dc, std::to_wstring(config_.cpus).c_str(), val, font_val_, theme::text_primary,
+        theme::draw_text(dc, std::to_wstring(cfg.cpus).c_str(), val, font_val_, theme::text_primary,
                          DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
         draw_icon_btn(CpuPlus, plus, theme::Icon::Plus);
         y += rh;
@@ -339,39 +350,29 @@ void SettingsWindow::paint_hardware(HDC dc, const RECT& pane)
         RECT val{plus.left - s(84), cy, plus.left, cy + bw};
         RECT minus{val.left - bw, cy, val.left, cy + bw};
         draw_icon_btn(MemMinus, minus, theme::Icon::Minus);
-        const std::wstring mtxt = std::to_wstring(config_.memory_mib) + L" MiB";
+        const std::wstring mtxt = std::to_wstring(cfg.memory_mib) + L" MiB";
         theme::draw_text(dc, mtxt.c_str(), val, font_val_, theme::text_primary,
                          DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
         draw_icon_btn(MemPlus, plus, theme::Icon::Plus);
 
-        const int py = y + s(54);
-        const int gap = s(8);
-        const int pw = (x1 - x0 - gap * 3) / 4;
-        const struct { Ctrl id; unsigned mib; const wchar_t* label; } presets[] = {
-            {Mem512, 512, L"512 MiB"}, {Mem1024, 1024, L"1 GiB"},
-            {Mem2048, 2048, L"2 GiB"}, {Mem4096, 4096, L"4 GiB"},
-        };
-        for (int i = 0; i < 4; ++i) {
-            const int px = x0 + i * (pw + gap);
-            const int pr = (i == 3) ? x1 : (px + pw);
-            RECT r{px, py, pr, py + s(28)};
-            boxes_.push_back({presets[i].id, r});
-            const bool act = config_.memory_mib == presets[i].mib;
-            const bool hov = hover_ == presets[i].id;
-            theme::draw_round_rect(dc, r,
-                                   act ? theme::accent : hov ? theme::hover_bg : theme::surface_bg,
-                                   act ? theme::accent : hov ? theme::border_strong : theme::border_subtle, s(7));
-            theme::draw_text(dc, presets[i].label, r, font_desc_,
-                             act ? theme::accent_ink : theme::text_primary,
-                             DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-        }
-        y += s(96);
+        y += s(56);
     }
     theme::draw_hline(dc, x0, x1, y, theme::border_subtle);
     y += s(10);
 
-    // Row 3: WHPX
-    {
+    if (installing) {
+        y += s(12);
+        theme::draw_text(dc, L"联网安装 Debian 13", {x0, y, x1, y + s(24)}, font_label_, theme::text_primary);
+        theme::draw_text(dc, L"确认后先删除旧系统盘和设置，再按所选配置从头安装。",
+                         {x0, y + s(26), x1, y + s(48)}, font_desc_, theme::text_secondary);
+        theme::draw_text(dc, L"安装需要联网。中断后，下次打开将重新开始安装。",
+                         {x0, y + s(50), x1, y + s(72)}, font_desc_, theme::text_secondary);
+        y += s(96);
+        theme::draw_text(dc, L"旧盘文件和软件将立即删除，即使安装失败也无法恢复。请先备份。",
+                         {x0, y, x1, y + s(22)}, font_label_, theme::danger_text);
+        draw_button(dc, CancelReinstall, x1 - s(122), y + s(32), L"取消", false);
+        draw_button(dc, ConfirmReinstall, x1, y + s(32), L"删除并重装", true);
+    } else {
         const int rh = s(56);
         theme::draw_text(dc, L"优先使用 WHPX 硬件加速", {x0, y + s(6), x1 - s(64), y + s(26)},
                          font_label_, theme::text_primary);
@@ -381,7 +382,7 @@ void SettingsWindow::paint_hardware(HDC dc, const RECT& pane)
         const int th = s(23);
         RECT tog{x1 - tw, y + (rh - th) / 2, x1, y + (rh + th) / 2};
         boxes_.push_back({WhpxToggle, tog});
-        theme::draw_toggle(dc, tog, config_.whpx, hover_ == WhpxToggle, dpi_);
+        theme::draw_toggle(dc, tog, cfg.whpx, hover_ == WhpxToggle, dpi_);
     }
 }
 
@@ -465,31 +466,24 @@ void SettingsWindow::paint_general(HDC dc, const RECT& pane)
     theme::draw_hline(dc, x0, x1, y, theme::border_subtle);
     y += s(18);
 
-    const auto button = [&](Ctrl id, int right, int top, const wchar_t* text, bool danger) {
-        const RECT r{right - s(112), top, right, top + s(32)};
-        boxes_.push_back({id, r});
-        const bool hov = hover_ == id;
-        const bool prs = pressed_ == id;
-        const COLORREF bg = danger ? (prs ? theme::danger_border : hov ? theme::danger_hover : theme::danger_bg)
-                                   : (prs ? theme::active_bg : hov ? theme::hover_bg : theme::surface_bg);
-        theme::draw_round_rect(dc, r, bg, danger ? theme::danger_border : theme::border_strong, s(7));
-        theme::draw_text(dc, text, r, font_label_, danger ? theme::danger_text : theme::text_primary,
-                         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-    };
-    if (confirm_reinstall_) {
-        theme::draw_text(dc, L"确认重装 Debian 13？", {x0, y, x1, y + s(22)}, font_label_, theme::danger_text);
-        theme::draw_text(dc, L"将清空虚拟机内的全部文件和软件，恢复默认设置。此操作无法撤销。",
-                         {x0, y + s(26), x1, y + s(46)}, font_label_, theme::text_secondary);
-        theme::draw_text(dc, L"请先备份重要文件。重装完成后，Debian 会自动启动。",
-                         {x0, y + s(48), x1, y + s(68)}, font_label_, theme::text_secondary);
-        button(CancelReinstall, x1 - s(122), y + s(84), L"取消", false);
-        button(ConfirmReinstall, x1, y + s(84), L"清空并重装", true);
-    } else {
-        theme::draw_text(dc, L"重装 Debian 13", {x0, y, x1 - s(128), y + s(22)}, font_label_, theme::text_primary);
-        theme::draw_text(dc, L"清空虚拟机内的数据和软件，恢复初始设置",
-                         {x0, y + s(24), x1 - s(128), y + s(44)}, font_desc_, theme::text_muted);
-        button(Reinstall, x1, y + s(6), L"重装…", true);
-    }
+    theme::draw_text(dc, L"重装 Debian", {x0, y, x1 - s(128), y + s(22)}, font_label_, theme::text_primary);
+    theme::draw_text(dc, L"先删除系统盘并重置设置，再从 Debian 官方联网安装",
+                     {x0, y + s(24), x1 - s(128), y + s(44)}, font_desc_, theme::text_muted);
+    draw_button(dc, Reinstall, x1, y + s(6), L"重装…", true);
+}
+
+void SettingsWindow::draw_button(HDC dc, Ctrl id, int right, int top, const wchar_t* text, bool danger)
+{
+    const auto s = [&](int v) { return theme::scale(dpi_, v); };
+    const RECT r{right - s(112), top, right, top + s(32)};
+    boxes_.push_back({id, r});
+    const bool hov = hover_ == id;
+    const bool prs = pressed_ == id;
+    const COLORREF bg = danger ? (prs ? theme::danger_border : hov ? theme::danger_hover : theme::danger_bg)
+                               : (prs ? theme::active_bg : hov ? theme::hover_bg : theme::surface_bg);
+    theme::draw_round_rect(dc, r, bg, danger ? theme::danger_border : theme::border_strong, s(7));
+    theme::draw_text(dc, text, r, font_label_, danger ? theme::danger_text : theme::text_primary,
+                     DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
 }
 
 void SettingsWindow::paint_logs(HDC dc, const RECT& pane)
@@ -500,10 +494,10 @@ void SettingsWindow::paint_logs(HDC dc, const RECT& pane)
     int y = pane.top + s(18);
 
     const int tab_h = s(28);
-    const Ctrl fids[3] = {LogFile0, LogFile1, LogFile2};
-    const int fws[3] = {s(82), s(74), s(94)};
+    const Ctrl fids[4] = {LogFile0, LogFile1, LogFile2, LogFile3};
+    const int fws[4] = {s(82), s(74), s(94), s(78)};
     int tx = x0;
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 4; ++i) {
         RECT r{tx, y, tx + fws[i], y + tab_h};
         boxes_.push_back({fids[i], r});
         const bool act = log_file_ == i;
@@ -624,7 +618,7 @@ void SettingsWindow::paint()
         for (const auto& n : navs) {
             RECT r{s(10), ny, side_w - s(10), ny + s(34)};
             boxes_.push_back({n.id, r});
-            const bool act = page_ == n.p;
+            const bool act = (page_ == Page::Reinstall ? Page::General : page_) == n.p;
             const bool hov = hover_ == n.id;
             if (act || hov) {
                 theme::draw_round_rect(dc, r, act ? theme::active_bg : theme::hover_bg,
@@ -643,7 +637,7 @@ void SettingsWindow::paint()
 
         RECT pane{side_w + 1, hdr_h, client.right, client.bottom};
         if (page_ == Page::General) paint_general(dc, pane);
-        else if (page_ == Page::Hardware) paint_hardware(dc, pane);
+        else if (page_ == Page::Hardware || page_ == Page::Reinstall) paint_hardware(dc, pane);
         else paint_logs(dc, pane);
 
         theme::draw_hline(dc, 0, client.right, 0, theme::border_strong);
@@ -718,9 +712,6 @@ LRESULT SettingsWindow::handle(UINT message, WPARAM wp, LPARAM lp)
             pressed_ = hit;
             SetCapture(window_);
             InvalidateRect(window_, nullptr, FALSE);
-        } else if (confirm_reinstall_) {
-            confirm_reinstall_ = false;
-            InvalidateRect(window_, nullptr, FALSE);
         }
         return 0;
     }
@@ -742,7 +733,7 @@ LRESULT SettingsWindow::handle(UINT message, WPARAM wp, LPARAM lp)
         return 0;
     case WM_KEYDOWN:
         if (wp == VK_ESCAPE) {
-            if (confirm_reinstall_) activate(CancelReinstall);
+            if (page_ == Page::Reinstall) activate(CancelReinstall);
             else hide();
             return 0;
         }

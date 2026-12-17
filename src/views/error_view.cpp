@@ -1,11 +1,10 @@
-#include "empty_view.h"
-#include "../../packaging/windows/resources.h"
+#include "error_view.h"
 
 #include <windowsx.h>
 #include <algorithm>
 #include <cwchar>
 
-EmptyView::EmptyView(HWND parent, unsigned dpi, std::function<void(Action)> on_action)
+ErrorView::ErrorView(HWND parent, unsigned dpi, std::function<void(Action)> on_action)
     : on_action_(std::move(on_action)), dpi_(dpi ? dpi : 96)
 {
     const HINSTANCE inst = GetModuleHandleW(nullptr);
@@ -16,27 +15,24 @@ EmptyView::EmptyView(HWND parent, unsigned dpi, std::function<void(Action)> on_a
         cls.lpfnWndProc = window_proc;
         cls.hInstance = inst;
         cls.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        cls.lpszClassName = L"Kapsel.EmptyView";
+        cls.lpszClassName = L"Kapsel.ErrorView";
         RegisterClassExW(&cls);
         registered = true;
     }
-    mark_ = static_cast<HICON>(LoadImageW(inst, MAKEINTRESOURCEW(IDI_KAPSEL), IMAGE_ICON,
-                                          64, 64, LR_DEFAULTCOLOR));
     rebuild_fonts();
-    window_ = CreateWindowExW(0, L"Kapsel.EmptyView", L"",
+    window_ = CreateWindowExW(0, L"Kapsel.ErrorView", L"",
         WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN, 0, 0, 0, 0, parent, nullptr, inst, this);
 }
 
-EmptyView::~EmptyView()
+ErrorView::~ErrorView()
 {
-    if (mark_) DestroyIcon(mark_);
     if (font_title_) DeleteObject(font_title_);
     if (font_sub_) DeleteObject(font_sub_);
     if (font_btn_) DeleteObject(font_btn_);
     if (font_link_) DeleteObject(font_link_);
 }
 
-void EmptyView::rebuild_fonts()
+void ErrorView::rebuild_fonts()
 {
     if (font_title_) DeleteObject(font_title_);
     if (font_sub_) DeleteObject(font_sub_);
@@ -49,21 +45,20 @@ void EmptyView::rebuild_fonts()
     font_link_  = theme::make_ui_font(dpi_, 9, FW_NORMAL);
 }
 
-void EmptyView::set_dpi(unsigned dpi)
+void ErrorView::set_dpi(unsigned dpi)
 {
     dpi_ = dpi ? dpi : 96;
     rebuild_fonts();
     InvalidateRect(window_, nullptr, FALSE);
 }
 
-void EmptyView::update(const AppConfig& config, const std::wstring& error_text)
+void ErrorView::update(const std::wstring& error_text)
 {
-    config_ = config;
     error_text_ = error_text;
     InvalidateRect(window_, nullptr, FALSE);
 }
 
-int EmptyView::hit_test(POINT pt) const
+int ErrorView::hit_test(POINT pt) const
 {
     for (size_t i = 0; i < items_.size(); ++i) {
         if (PtInRect(&items_[i].rect, pt)) return static_cast<int>(i);
@@ -71,7 +66,7 @@ int EmptyView::hit_test(POINT pt) const
     return -1;
 }
 
-void EmptyView::paint()
+void ErrorView::paint()
 {
     PAINTSTRUCT ps{};
     HDC raw = BeginPaint(window_, &ps);
@@ -88,46 +83,20 @@ void EmptyView::paint()
         const int cw = client.right - client.left;
         const int ch = client.bottom - client.top;
 
-        const bool has_err = !error_text_.empty();
-        const int err_h = has_err ? s(72) : 0;
-        const int err_gap = has_err ? s(22) : 0;
-        const int total_h = s(64) + s(16) + s(32) + s(24) + err_gap + err_h + s(24) + s(40) + s(24) + s(24);
-        int y = std::max(s(28), (ch - total_h) / 2 - s(10));
-
-        const int icon_sz = s(64);
-        if (mark_) {
-            DrawIconEx(dc, (cw - icon_sz) / 2, y, mark_, icon_sz, icon_sz, 0, nullptr, DI_NORMAL);
-        }
-        y += icon_sz + s(16);
-
-        theme::draw_text(dc, L"Debian 13",
-                         {s(24), y, cw - s(24), y + s(32)}, font_title_, theme::text_primary,
-                         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
-        y += s(34);
-
-        const std::wstring meta =
-            std::to_wstring(config_.cpus) + L" vCPU · " +
-            std::to_wstring(config_.memory_mib) + L" MiB · " +
-            (config_.whpx ? L"WHPX" : L"TCG");
-        theme::draw_text(dc, meta.c_str(), {s(24), y, cw - s(24), y + s(22)}, font_sub_, theme::text_muted,
-                         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
-        y += s(22);
-
-        if (has_err) {
-            y += s(18);
-            const int ew = std::min(s(440), std::max(s(280), cw - s(64)));
-            RECT erc{(cw - ew) / 2, y, (cw + ew) / 2, y + err_h};
-            theme::draw_round_rect(dc, erc, theme::danger_bg, theme::danger_border, s(10));
-            theme::draw_icon(dc, theme::Icon::Alert, {erc.left + s(14), erc.top, erc.left + s(34), erc.bottom},
-                             theme::danger_text, dpi_);
-            theme::draw_text(dc, error_text_.c_str(),
-                             {erc.left + s(40), erc.top + s(10), erc.right - s(14), erc.bottom - s(10)},
-                             font_sub_, theme::danger_text,
-                             DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX);
-            y += err_h;
-        }
-
-        y += s(26);
+        const int ew = std::min(s(460), cw - s(48));
+        int y = std::max(s(16), (ch - s(226)) / 2);
+        theme::draw_text(dc, L"虚拟机运行失败",
+                         {s(24), y, cw - s(24), y + s(36)}, font_title_, theme::text_primary,
+                         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        y += s(52);
+        RECT erc{(cw - ew) / 2, y, (cw + ew) / 2, y + s(72)};
+        theme::draw_round_rect(dc, erc, theme::danger_bg, theme::danger_border, s(10));
+        theme::draw_icon(dc, theme::Icon::Alert, {erc.left + s(14), erc.top, erc.left + s(34), erc.bottom},
+                         theme::danger_text, dpi_);
+        theme::draw_text(dc, error_text_.c_str(),
+                         {erc.left + s(40), erc.top + s(10), erc.right - s(14), erc.bottom - s(10)},
+                         font_sub_, theme::danger_text, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX);
+        y = erc.bottom + s(20);
         const int btn_h = s(40);
         auto draw_primary_pill = [&](const RECT& r, int idx, const wchar_t* label) {
             const COLORREF bg = pressed_ == idx ? theme::accent_press :
@@ -149,8 +118,8 @@ void EmptyView::paint()
         const int bw = s(156);
         RECT button{(cw - bw) / 2, y, (cw + bw) / 2, y + btn_h};
         items_.push_back({Action::StartVm, button});
-        draw_primary_pill(button, 0, has_err ? L"重新启动" : L"启动 Debian");
-        y += btn_h + s(22);
+        draw_primary_pill(button, 0, L"重试");
+        y += btn_h + s(18);
 
         const struct { Action action; const wchar_t* label; int w; } links[] = {
             {Action::OpenSettings, L"设置", s(44)},
@@ -178,19 +147,19 @@ void EmptyView::paint()
     EndPaint(window_, &ps);
 }
 
-LRESULT CALLBACK EmptyView::window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp)
+LRESULT CALLBACK ErrorView::window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp)
 {
     if (message == WM_NCCREATE) {
-        auto* self = static_cast<EmptyView*>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams);
+        auto* self = static_cast<ErrorView*>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams);
         self->window_ = window;
         SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
         return TRUE;
     }
-    auto* self = reinterpret_cast<EmptyView*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    auto* self = reinterpret_cast<ErrorView*>(GetWindowLongPtrW(window, GWLP_USERDATA));
     return self ? self->handle(message, wp, lp) : DefWindowProcW(window, message, wp, lp);
 }
 
-LRESULT EmptyView::handle(UINT message, WPARAM wp, LPARAM lp)
+LRESULT ErrorView::handle(UINT message, WPARAM wp, LPARAM lp)
 {
     switch (message) {
     case WM_KEYDOWN:

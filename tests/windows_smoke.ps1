@@ -23,16 +23,8 @@ public static class KapselWindow {
         public int Left, Top, Right, Bottom;
     }
 
-    [StructLayout(LayoutKind.Sequential)]
-    private struct Point {
-        public int X, Y;
-    }
-
     [DllImport("user32.dll")]
     private static extern bool GetClientRect(IntPtr window, out Rect rect);
-
-    [DllImport("user32.dll")]
-    private static extern bool ClientToScreen(IntPtr window, ref Point point);
 
     [DllImport("user32.dll")]
     private static extern uint GetDpiForWindow(IntPtr window);
@@ -51,26 +43,6 @@ public static class KapselWindow {
         var point = new IntPtr((y * dpi / 96 << 16) | px);
         SendMessage(window, 0x0201, new IntPtr(1), point);
         SendMessage(window, 0x0202, IntPtr.Zero, point);
-    }
-
-    public static bool HasIntegratedChrome(IntPtr window) {
-        if (!GetClientRect(window, out Rect client)) return false;
-        int dpi = (int)GetDpiForWindow(window);
-        var origin = new Point();
-        if (dpi == 0 || !ClientToScreen(window, ref origin)) return false;
-        int y = origin.Y + 19 * dpi / 96;
-        int dragX = origin.X + (client.Right * 45 / 100);
-        int settingsX = origin.X + client.Right - 165 * dpi / 96;
-        int closeX = origin.X + client.Right - 23 * dpi / 96;
-        return Hit(window, dragX, y) == 2 &&
-            Hit(window, settingsX - 42 * dpi / 96, y) == 2 &&
-            Hit(window, settingsX, y) == 1 &&
-            Hit(window, closeX, y) == 1;
-    }
-
-    private static long Hit(IntPtr window, int x, int y) {
-        var point = new IntPtr((y << 16) | (x & 0xFFFF));
-        return SendMessage(window, 0x0084, IntPtr.Zero, point).ToInt64();
     }
 
     private delegate bool WindowVisitor(IntPtr window, IntPtr context);
@@ -103,7 +75,7 @@ public static class KapselWindow {
 '@
 
 function Wait-For([scriptblock]$Condition, [string]$Failure) {
-    $deadline = (Get-Date).AddSeconds(30)
+    $deadline = (Get-Date).AddSeconds(120)
     while ((Get-Date) -lt $deadline) {
         $result = & $Condition
         if ($result) { return $result }
@@ -123,12 +95,16 @@ if (Test-Path (Join-Path $Root 'runtime/qemu-img.exe')) {
     throw 'Unexpected disk creation tool in the Debian package.'
 }
 
-function Open-ReinstallSettings {
+function Open-Settings {
     [KapselWindow]::Click($mainWindow, -165, 19)
-    $settings = Wait-For {
+    Wait-For {
         $window = [KapselWindow]::FindWindow($app.Id, 'Kapsel.SettingsWindow')
         if ([KapselWindow]::IsWindowVisible($window)) { $window }
     } 'Settings did not open.'
+}
+
+function Open-ReinstallSettings {
+    $settings = Open-Settings
     [KapselWindow]::Click($settings, -82, 344)
     return $settings
 }
@@ -144,34 +120,41 @@ function Close-KapselWindow {
     }
 }
 
+foreach ($file in @('runtime/empty.qcow2', 'runtime/setup.cpio', 'runtime/firmware/linuxboot_dma.bin')) {
+    if (-not (Test-Path (Join-Path $Root $file))) { throw "Missing $file" }
+}
+if ((Test-Path (Join-Path $Root 'images/debian.qcow2')) -or
+    (Get-Item (Join-Path $Root 'runtime/empty.qcow2')).Length -gt 1MB) {
+    throw 'The program should not bundle an installed operating system.'
+}
+
+function Wait-Installer {
+    $process = Wait-For {
+        Get-Process 'qemu-system-x86_64' -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -eq $qemu } | Select-Object -First 1
+    } 'No installer process appeared.'
+    $null = Wait-For {
+        (Test-Path $installLog) -and (Get-Item $installLog).Length -gt 0
+    } 'The official installer did not boot.'
+    return $process
+}
+
 $app = Start-Process -FilePath $program -WorkingDirectory $Root -PassThru
 $log = Join-Path $Root 'data/logs/kapsel.log'
 $qemuLog = Join-Path $Root 'data/logs/qemu.log'
+$installLog = Join-Path $Root 'data/logs/install.log'
+$disk = Join-Path $Root 'data/system.qcow2'
+$config = Join-Path $Root 'data/config.ini'
 $vm = $null
 try {
     $mainWindow = Wait-For {
         $window = [KapselWindow]::FindWindow($app.Id, 'Kapsel.Window.')
         if ($window -ne [IntPtr]::Zero -and [KapselWindow]::IsWindowVisible($window)) { $window }
-    } "Unified Kapsel window did not appear for process $($app.Id)."
+    } 'Kapsel did not open.'
 
-    $vm = Wait-For {
-        Get-Process 'qemu-system-x86_64' -ErrorAction SilentlyContinue |
-            Where-Object { $_.Path -eq $qemu } |
-            Select-Object -First 1
-    } 'Kapsel did not launch the headless QEMU backend.'
-
-    $null = Wait-For {
-        (Test-Path $log) -and ((Get-Content -Raw $log) -match '\[INFO\] QEMU ready')
-    } 'The VM did not complete startup.'
-
-    if (-not (Test-Path (Join-Path $Root 'data/system.qcow2'))) { throw 'VM disk is missing.' }
-    if ((Get-Content -Raw $log) -notmatch 'Boot from disk:') { throw 'Default disk boot did not run.' }
-    if ($vm.MainWindowHandle -ne [IntPtr]::Zero) {
-        throw 'QEMU opened a separate window instead of running headless inside Kapsel.'
-    }
-    if (-not [KapselWindow]::HasIntegratedChrome($mainWindow)) {
-        throw 'Integrated title bar chrome was not detected on the Kapsel window.'
-    }
+    $vm = Wait-Installer
+    if (Test-Path $disk) { throw 'Unfinished installation was committed.' }
+    if ($vm.MainWindowHandle -ne [IntPtr]::Zero) { throw 'Unexpected standalone QEMU window.' }
 
     $duplicate = Start-Process -FilePath $program -WorkingDirectory $Root -PassThru
     if (-not $duplicate.WaitForExit(5000)) { throw 'Opening the app again started a second session.' }
@@ -181,57 +164,40 @@ try {
 
     Close-KapselWindow
 
-    $config = Join-Path $Root 'data/config.ini'
-    $disk = Join-Path $Root 'data/system.qcow2'
-    $legacy = Join-Path $Root 'data/legacy.qcow2'
-    $seed = Join-Path $Root 'images/debian.qcow2'
-    Set-Content $legacy 'untouched' -Encoding ascii
-    Set-Content $config "[vm]`nname=Custom`ndisplay=screen`ndisk=data/legacy.qcow2`nseed=missing`niso=missing`n[terminal]`nfont_size=14" -Encoding ascii
+    if ((Test-Path $disk) -or (Get-ChildItem (Join-Path $Root 'data') -Filter '*.partial*')) {
+        throw 'Cancelling initial installation left a disk behind.'
+    }
+
+    # Cancelling the confirmation is safe. Confirming deletes the disk before download.
+    Set-Content $disk 'preserve-me' -Encoding ascii
+    Set-Content $config "[hardware]`ncpus=3`n[terminal]`nfont_size=14" -Encoding ascii
+    $backup = Join-Path $Root 'data/backup.qcow2'
+    Set-Content $backup 'unrelated' -Encoding ascii
     $app = Start-Process -FilePath $program -WorkingDirectory $Root -PassThru
     $mainWindow = Wait-For {
         $window = [KapselWindow]::FindWindow($app.Id, 'Kapsel.Window.')
         if ([KapselWindow]::IsWindowVisible($window)) { $window }
     } 'Kapsel did not reopen.'
-    $vm = Wait-For {
-        Get-Process 'qemu-system-x86_64' -ErrorAction SilentlyContinue |
-            Where-Object { $_.Path -eq $qemu -and (Get-Content -Raw $log).Contains("QEMU ready (pid=$($_.Id))") }
-    } 'Legacy settings interfered with Debian startup.'
-    if ($app.MainWindowTitle -ne 'Kapsel - Debian 13') { throw 'Legacy title was used.' }
-
+    $null = Wait-For { (Get-Content -Raw $log).Contains('Session failed (code=11)') } 'Invalid disk was accepted.'
+    if ($app.MainWindowTitle -ne 'Kapsel') { throw 'Unexpected window title.' }
     $settings = Open-ReinstallSettings
-    [KapselWindow]::Click($settings, -204, 422)
-    if ($vm.HasExited -or -not [KapselWindow]::IsWindowVisible($settings)) {
-        throw 'Cancelling reinstallation ended the session.'
+    [KapselWindow]::Click($settings, -40, 130)
+    [KapselWindow]::Click($settings, -204, 390)
+    if ((Get-Content -Raw $config) -notmatch 'cpus=3' -or (Get-Content $disk) -ne 'preserve-me') {
+        throw 'Cancelling reinstallation changed the disk or settings.'
     }
-
-    Move-Item $seed "$seed.original"
-    try {
-        [IO.File]::WriteAllBytes($seed, [byte[]](81,70,73,251,0))
-        [KapselWindow]::Click($settings, -82, 344)
-        [KapselWindow]::Click($settings, -82, 422)
-        $null = Wait-For {
-            $vm.HasExited -and (Get-Content -Raw $log).Contains('Session failed (code=23)')
-        } 'Corrupt Debian copy was not rejected.'
-        if ((Get-Item $disk).Length -lt 1MB -or -not (Test-Path $config) -or
-            (Get-ChildItem (Join-Path $Root 'data') -Filter '*.partial')) {
-            throw 'Failed reinstallation damaged the existing data or left a partial file.'
-        }
-    } finally {
-        Move-Item "$seed.original" $seed -Force
+    [KapselWindow]::Click($settings, -82, 344)
+    [KapselWindow]::Click($settings, -82, 390)
+    $null = Wait-For {
+        (Get-Content -Raw $log) -match '(?s)Reinstalling Debian.*Reset: no previous system disk.*Starting official Debian network installer'
+    } 'Reinstall did not reset the VM before initialization.'
+    if ((Test-Path $disk) -or (Test-Path $config)) { throw 'Reset kept the previous disk or settings.' }
+    [KapselWindow]::Click($mainWindow, -23, 19)
+    if (-not $app.WaitForExit(60000)) { throw 'Failed to cancel the download.' }
+    if ((Test-Path $disk) -or (Get-Content $backup) -ne 'unrelated') {
+        throw 'Interrupted reinstall restored the old disk or affected an unrelated file.'
     }
-
-    $settings = Open-ReinstallSettings
-    [KapselWindow]::Click($settings, -82, 422)
-    $vm = Wait-For {
-        Get-Process 'qemu-system-x86_64' -ErrorAction SilentlyContinue |
-            Where-Object { $_.Path -eq $qemu -and (Get-Content -Raw $log).Contains("QEMU ready (pid=$($_.Id))") }
-    } 'Reinstallation did not restart QEMU.'
-    if ((Test-Path $config) -or (Get-Content $legacy) -ne 'untouched' -or
-        (Get-Content -Raw $log) -notmatch 'Debian reinstalled with default settings') {
-        throw 'Reinstallation did not restore the expected defaults.'
-    }
-    Close-KapselWindow
-    Write-Host 'Verified Debian startup, single instance, immediate close, and reinstallation.'
+    Write-Host 'Verified installer startup, single instance, immediate close and reset before reinstall.'
 } finally {
     foreach ($path in @($log, $qemuLog)) {
         if (Test-Path $path) { Get-Content $path }

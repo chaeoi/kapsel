@@ -2,7 +2,7 @@
 
 #include "app/config.h"
 #include "app/theme.h"
-#include "views/empty_view.h"
+#include "views/error_view.h"
 #include "views/settings_window.h"
 #include "views/terminal_view.h"
 #include "virtualization/vm_session.h"
@@ -20,8 +20,11 @@ public:
     int run();
 
 private:
+    enum class AfterStop { None, Restart, Reinstall };
+
     enum ChromeHit {
         HitNone = 0,
+        HitRestart,
         HitSettings,
         HitMin,
         HitMax,
@@ -37,7 +40,7 @@ private:
     int title_bar_height() const { return px(38); }
 
     void start_vm(bool reinstall = false);
-    void reinstall_debian();
+    void restart_vm(AfterStop action);
     void open_settings(SettingsWindow::Page page);
     void update_visible_view();
     void focus_active_view();
@@ -47,12 +50,13 @@ private:
     void activate_chrome(ChromeHit hit);
     void paint_chrome();
     void on_vm_state(VmState next, LPARAM detail);
-    void on_empty_action(EmptyView::Action action);
+    void on_error_action(ErrorView::Action action);
     void open_path(const std::wstring& path) const;
     void refresh_views();
 
     std::wstring directory_;
     AppConfig config_;
+    AppConfig install_config_;
     unsigned dpi_ = 96;
 
     HWND window_{};
@@ -62,14 +66,15 @@ private:
 
     std::unique_ptr<VmSession> session_;
     std::unique_ptr<TerminalView> terminal_;
-    std::unique_ptr<EmptyView> empty_view_;
+    std::unique_ptr<ErrorView> error_view_;
     std::unique_ptr<SettingsWindow> settings_win_;
 
     VmState state_ = VmState::Stopped;
-    bool reinstall_pending_ = false;
+    AfterStop after_stop_ = AfterStop::None;
     std::wstring error_text_;
     std::wstring guest_title_;
 
+    RECT rc_restart_{};
     RECT rc_settings_{};
     RECT rc_min_{};
     RECT rc_max_{};

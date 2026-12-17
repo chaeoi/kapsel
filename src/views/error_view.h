@@ -1,6 +1,5 @@
 #pragma once
 
-#include "app/config.h"
 #include "app/theme.h"
 
 #include <windows.h>
@@ -8,7 +7,7 @@
 #include <string>
 #include <vector>
 
-class EmptyView {
+class ErrorView {
 public:
     enum class Action {
         StartVm,
@@ -17,15 +16,15 @@ public:
         OpenFolder,
     };
 
-    EmptyView(HWND parent, unsigned dpi, std::function<void(Action)> on_action);
-    ~EmptyView();
+    ErrorView(HWND parent, unsigned dpi, std::function<void(Action)> on_action);
+    ~ErrorView();
 
-    EmptyView(const EmptyView&) = delete;
-    EmptyView& operator=(const EmptyView&) = delete;
+    ErrorView(const ErrorView&) = delete;
+    ErrorView& operator=(const ErrorView&) = delete;
 
     HWND handle() const { return window_; }
     void set_dpi(unsigned dpi);
-    void update(const AppConfig& config, const std::wstring& error_text);
+    void update(const std::wstring& error_text);
 
 private:
     struct HitItem {
@@ -42,13 +41,11 @@ private:
     HWND window_{};
     std::function<void(Action)> on_action_;
     unsigned dpi_ = 96;
-    HICON mark_{};
     HFONT font_title_{};
     HFONT font_sub_{};
     HFONT font_btn_{};
     HFONT font_link_{};
 
-    AppConfig config_;
     std::wstring error_text_;
 
     std::vector<HitItem> items_;

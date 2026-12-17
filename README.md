@@ -1,64 +1,62 @@
 # Kapsel
 
-Windows x64 便携虚拟机。解压后直接双击 `Kapsel.exe`，无需任何外挂配置文件，即可在统一原生暗色终端窗口中离线启动内置 Debian 13（`root@debian`）。
+Windows x64 便携虚拟机。首次启动自动从 Debian 官方下载并安装 Debian 13，完成后直接进入 `root@debian` 终端。以后从本地系统盘启动，可离线使用。
 
 [下载 Windows x64 便携包](https://github.com/chaeoi/kapsel/releases/latest)
 
-## 使用
+## 首次启动
 
-在 Windows 10 2004 或更新版本的 x64 系统上，将 ZIP 完整解压到有写入权限的目录。
+在 Windows 10 2004 或更新版本的 x64 系统上，将 ZIP 完整解压到有写入权限的目录，双击 `Kapsel.exe`。安装期间请保持联网。程序先下载约 51 MiB 的安装内核和初始文件系统，随后安装器从 Debian 软件仓库下载系统软件包。耗时取决于网络和虚拟化性能。
+
+Kapsel 使用 [Debian 13 官方网络安装文件](https://deb.debian.org/debian/dists/trixie/main/installer-amd64/current/images/netboot/debian-installer/amd64/)中的 `linux` 和 `initrd.gz`，通过 HTTPS 获取并核对同一目录树的 [SHA256SUMS](https://deb.debian.org/debian/dists/trixie/main/installer-amd64/current/images/SHA256SUMS)。安装器通过 [Debian 预配置](https://www.debian.org/releases/trixie/amd64/apb.en.html) 完成分区、安装和终端配置。便携包仅带空白磁盘模板和安装配置，无需自行准备 ISO。
+
+新系统盘容量固定为 16 GiB，按实际写入量占用宿主机空间。安装阶段临时使用 2 个虚拟 CPU 和 1 GiB 内存。安装后默认使用 1 个虚拟 CPU、512 MiB 内存和用户态 NAT。
+
+仅本地终端 `/dev/hvc0` 自动登录 root。安装时会锁定 root 密码，空密码也无法通过密码验证。能打开 Kapsel 的人就能获得虚拟机内的 root 权限，请妥善保管便携目录。
+
+## 使用
 
 | 操作 | 用法 |
 | --- | --- |
-| 启动 | 双击 `Kapsel.exe` 直接进入会话，首次启动自动从 `images/debian.qcow2` 初始化工作磁盘 `data/system.qcow2`。再次双击会唤起当前窗口。 |
-| 终端交互 | 内置 `libvterm` 原生终端，支持 UTF-8 / 中文、256 色与真彩色、5000 行回滚、鼠标拖拽选区 / 双击选词 / 三击选行、`Ctrl+Shift+C` / `Ctrl+Shift+V`（及暗色右键菜单）复制粘贴。 |
-| 缩放与自动重排 | 拖动窗口边缘或按 `Ctrl+=`、`Ctrl+-`、`Ctrl+0` / `Ctrl+滚轮` 缩放字号时，已输出内容与历史回滚会自动重排，并同步更新 VirtIO 控制台 `hvc0` 行列（角落短暂显示当前尺寸）。 |
+| 启动 | 双击 `Kapsel.exe`。重复打开会唤起已有窗口。 |
 | 设置 | 点击右上角齿轮或按 `Ctrl+,`。字号立即生效，CPU、内存、WHPX 加速和调试日志设置在下次启动时生效。 |
-| 退出 | 点击主窗口 × 或按 `Alt+F4` 立即关闭窗口并断电。已写入系统盘的数据会保留，未保存或尚未写入磁盘的更改可能丢失。重要操作后建议先在 Debian 中运行 `sync`。 |
+| 终端 | `Ctrl+Shift+C` / `Ctrl+Shift+V` 复制和粘贴。双击选词，三击选行。 |
+| 缩放 | `Ctrl+=`、`Ctrl+-`、`Ctrl+0` 或 `Ctrl+滚轮`。 |
+| 重启 | 点击齿轮左侧的「重启」，重新启动当前系统并应用最新设置。 |
+| 退出 | 点击 × 或按 `Alt+F4` 立即关闭窗口并断电。执行 `poweroff` 正常关机后窗口也会自动关闭。 |
 
-默认使用 1 个虚拟 CPU、512 MiB 内存、4 GiB 系统盘和用户态 NAT。在「虚拟硬件」中可以开启优先使用 WHPX，不可用时自动回退到 TCG。 [WHPX 文档](https://www.qemu.org/docs/master/system/whpx.html)
+重启按钮和关窗都会直接断电。请先保存文件并执行 `sync`，避免丢失尚未写入磁盘的更改。虚拟硬件设置可开启 [WHPX 加速](https://www.qemu.org/docs/master/system/whpx.html)，不可用时自动回退到 TCG。
 
-## 重装 Debian
+## 重装和升级
 
-在「设置 → 常规」点击「重装…」，确认「清空并重装」后会结束当前会话，恢复内置 Debian 13 和应用默认设置，然后自动启动。Debian 启动失败时也可以打开设置重装。
+「设置 → 常规 → 重装…」默认使用初始配置，可重新选择 CPU、内存和 WHPX。确认前取消不会修改系统盘或设置。
 
-**重装会清空虚拟机内的文件和已安装的软件，无法撤销。** 如需完整备份，先退出 Kapsel，再将 `data/system.qcow2` 复制到其他目录。
+**点击「删除并重装」后，Kapsel 会停止虚拟机，立即删除 `data/system.qcow2` 和旧设置，再执行首次启动的联网安装流程。** 即使断网或退出，旧盘也无法恢复。请提前退出程序，将 `data/system.qcow2` 备份到其他目录。
 
-- 首次启动和重装均从 `images/debian.qcow2` 创建临时副本。便携包会校验副本的 SHA-256，通过后才会替换系统盘。校验失败时，请从同一版本的原始 ZIP 重新解压内置文件。
-- 重装会重置 `data/config.ini`，保留运行日志。升级时沿用 `data/system.qcow2`，忽略旧配置中的虚拟机名称、显示方式和自选磁盘路径。其他路径的磁盘文件不会被修改。
+重装只保留运行日志和本次选择的新配置。安装中断后再次打开程序，会从头初始化。若旧盘被占用、无法删除，程序会提示错误并停止重装。
 
-## 运行日志
+升级程序时保留 `data` 文件夹。已有系统盘直接启动，升级不会改动盘内的软件包和系统配置。安装配置的变化只在首次安装或重装时生效。启动失败时可查看日志、重试或进入设置重装。
 
-「设置 → 运行日志」可以查看、刷新和复制日志。`data/logs/kapsel.log` 记录启动、重装和退出事件，达到 1 MiB 后在下次启动时轮换。`qemu.log` 保存 QEMU 输出，`firmware.log` 记录 BIOS 启动结果。
+## 网络和日志
+
+Kapsel 使用 Debian 安装器默认的内核、网卡命名、DHCP 和 DNS 配置，不指定额外软件包，也不配置 mDNS。需要其他工具时，可在虚拟机内通过 APT 安装。
+
+「设置 → 运行日志」可以查看、刷新和复制日志。`data/logs/kapsel.log` 记录启动、重装和退出事件。`install.log` 记录最近一次安装器的控制台输出。`qemu.log` 保存 QEMU 输出，`firmware.log` 记录 BIOS 启动结果。
 
 ## 源码构建
 
-构建环境为 Ubuntu 24.04 x86-64。镜像构建使用独立挂载命名空间，需要 root 和可用的 loop 设备。
+构建环境为 Ubuntu 24.04 x86-64。
 
 ```sh
 sudo apt-get install cmake ninja-build g++-mingw-w64-x86-64-win32 \
-  binutils-mingw-w64-x86-64 pkg-config python3-venv zstd debootstrap \
-  grub-pc-bin grub2-common qemu-system-x86 qemu-utils
-
+  binutils-mingw-w64-x86-64 pkg-config python3-venv zstd cpio \
+  qemu-system-x86 qemu-utils
 build_root="$(mktemp -d)"
 python3 tools/build_qemu.py --work-dir "$build_root/qemu" --output-dir "$build_root/runtime"
-sudo tools/build_debian_image.sh "$build_root/debian.qcow2"
-python3 tests/debian_smoke.py "$build_root/debian.qcow2"
-python3 tools/package.py --qemu-runtime "$build_root/runtime" \
-  --debian-image "$build_root/debian.qcow2" --output-dir "$build_root/artifacts"
+python3 tools/package.py --qemu-runtime "$build_root/runtime" --output-dir "$build_root/artifacts"
+python3 -m unittest discover -s tests -v
 ```
 
-| 路径 | 职责 |
-| --- | --- |
-| `src/app/` | 统一暗色主窗口、极简标题栏、GDI+ 抗锯齿主题与统一内置配置 |
-| `src/views/` | 支持自动重排的原生 `libvterm` 终端、启动失败页、设置和日志窗 |
-| `src/virtualization/` | Debian 系统盘初始化与校验、QEMU 进程、命名管道终端和 QMP |
-| `src/diagnostics/` | 日志格式、级别和轮换 |
-| `images/debian/` | Debian 软件包和启动配置 |
-| `third_party/qemu/` | QEMU 版本锁、精简设备清单与后端补丁 |
-| `packaging/windows/` | Windows 工具链和应用资源 |
-| `tools/`、`tests/` | 构建、打包、验收和发布 |
+`images/debian/` 包含安装应答文件和系统配置。`tools/package.py` 生成空白 QCOW2 模板和配置归档。`src/virtualization/` 负责下载校验、系统初始化、QEMU 和终端通信。
 
-GitHub Actions 从源码构建 QEMU，在临时写入层验证 Debian 启动、持久化和 NAT，再在 Windows 验证便携包的启动、关窗退出和重装流程。通过检查的 `main` 构建会发布 ZIP、QEMU 源码归档和 SHA-256 校验文件。
-
-QEMU 11.1.3 运行时使用 Q35、VirtIO、NAT 和 BIOS。内置镜像的 `/usr/share/doc/` 保留上游版权说明，`images/debian.packages` 记录软件包与源码包版本。 [QEMU](https://www.qemu.org/) · [Debian 源码归档](https://snapshot.debian.org/)
+GitHub Actions 在 Windows 上检查安装器启动、单实例和中途取消，发布 ZIP、QEMU 源码归档和校验文件。若已完成一次安装，可在退出 Kapsel 后用 `python3 tests/debian_smoke.py /path/to/data/system.qcow2` 在 Linux 下通过临时写入层验证离线登录、root 密码锁定、持久化、NAT 和正常关机。

@@ -1,3 +1,4 @@
+#include "virtualization/debian_installer.h"
 #include "app_window.h"
 #include "../../packaging/windows/resources.h"
 
@@ -8,8 +9,6 @@
 #include <utility>
 
 namespace {
-constexpr wchar_t debian[] = L"Debian 13";
-
 int frame_metric(int metric, unsigned dpi)
 {
     using MetricForDpiFn = int (WINAPI*)(int, UINT);
@@ -44,7 +43,7 @@ void AppWindow::set_dpi(unsigned dpi)
     dpi_ = dpi ? dpi : 96;
     rebuild_fonts();
     if (terminal_) terminal_->set_dpi(dpi_);
-    if (empty_view_) empty_view_->set_dpi(dpi_);
+    if (error_view_) error_view_->set_dpi(dpi_);
     if (settings_win_) settings_win_->set_dpi(dpi_);
 }
 
@@ -75,7 +74,7 @@ bool AppWindow::create(HINSTANCE instance, const wchar_t* window_class, int show
         x = work.left + std::max<LONG>(0, ((work.right - work.left) - width) / 2);
         y = work.top + std::max<LONG>(0, ((work.bottom - work.top) - height) / 2);
     }
-    if (!CreateWindowExW(WS_EX_APPWINDOW, window_class, L"Kapsel - Debian 13", style,
+    if (!CreateWindowExW(WS_EX_APPWINDOW, window_class, L"Kapsel", style,
                          x, y, width, height, nullptr, nullptr, instance, this))
         return false;
 
@@ -114,7 +113,7 @@ void AppWindow::start_vm(bool reinstall)
     guest_title_.clear();
     terminal_->reset();
     terminal_->set_placeholder(reinstall ? L"正在重装 Debian 13…" : L"正在启动 Debian 13…");
-    if (session_->start(config_, terminal_->cols(), terminal_->rows(), reinstall)) {
+    if (session_->start(reinstall ? install_config_ : config_, terminal_->cols(), terminal_->rows(), reinstall)) {
         state_ = reinstall ? VmState::Reinstalling : VmState::Starting;
     } else {
         error_text_ = L"无法启动 Debian 后台会话。";
@@ -123,19 +122,20 @@ void AppWindow::start_vm(bool reinstall)
     refresh_views();
 }
 
-void AppWindow::reinstall_debian()
+void AppWindow::restart_vm(AfterStop action)
 {
-    if (state_ == VmState::Reinstalling) return;
+    if (after_stop_ != AfterStop::None || state_ == VmState::Reinstalling) return;
+    const bool reinstall = action == AfterStop::Reinstall;
     if (state_ == VmState::Stopped) {
-        start_vm(true);
+        start_vm(reinstall);
         return;
     }
     // Wait for the worker to release the disk lock without blocking the window.
-    reinstall_pending_ = true;
-    state_ = VmState::Reinstalling;
+    after_stop_ = action;
+    state_ = reinstall ? VmState::Reinstalling : VmState::Starting;
     session_->stop();
     terminal_->reset();
-    terminal_->set_placeholder(L"正在重装 Debian 13…");
+    terminal_->set_placeholder(reinstall ? L"正在重装 Debian 13…" : L"正在重启 Debian 13…");
     refresh_views();
 }
 
@@ -151,7 +151,7 @@ void AppWindow::update_visible_view()
 {
     const bool active = state_ != VmState::Stopped;
     ShowWindow(terminal_->handle(), active ? SW_SHOW : SW_HIDE);
-    ShowWindow(empty_view_->handle(), active ? SW_HIDE : SW_SHOW);
+    ShowWindow(error_view_->handle(), active ? SW_HIDE : SW_SHOW);
     focus_active_view();
 }
 
@@ -159,12 +159,12 @@ void AppWindow::focus_active_view()
 {
     if (settings_win_ && GetActiveWindow() == settings_win_->handle()) return;
     if (state_ != VmState::Stopped && terminal_) SetFocus(terminal_->handle());
-    else if (empty_view_) SetFocus(empty_view_->handle());
+    else if (error_view_) SetFocus(error_view_->handle());
 }
 
 void AppWindow::refresh_views()
 {
-    if (empty_view_) empty_view_->update(config_, error_text_);
+    if (error_view_) error_view_->update(error_text_);
     if (settings_win_) settings_win_->set_state(config_, state_ != VmState::Stopped);
     InvalidateRect(window_, nullptr, FALSE);
 }
@@ -183,7 +183,7 @@ void AppWindow::layout_children()
         if (child) MoveWindow(child, 0, top, w, h, TRUE);
     };
     if (terminal_) place(terminal_->handle());
-    if (empty_view_) place(empty_view_->handle());
+    if (error_view_) place(error_view_->handle());
 }
 
 void AppWindow::update_chrome_rects(const RECT& client)
@@ -198,6 +198,7 @@ void AppWindow::update_chrome_rects(const RECT& client)
 
     const int rx = rc_min_.left - px(8);
     rc_settings_ = {rx - tool_w, px(4), rx, bar_h - px(4)};
+    rc_restart_ = {rc_settings_.left - px(70), px(4), rc_settings_.left - px(4), bar_h - px(4)};
 }
 
 AppWindow::ChromeHit AppWindow::hit_test_chrome(POINT pt) const
@@ -205,6 +206,7 @@ AppWindow::ChromeHit AppWindow::hit_test_chrome(POINT pt) const
     if (PtInRect(&rc_close_, pt)) return HitClose;
     if (PtInRect(&rc_max_, pt)) return HitMax;
     if (PtInRect(&rc_min_, pt)) return HitMin;
+    if (state_ == VmState::Running && PtInRect(&rc_restart_, pt)) return HitRestart;
     if (state_ != VmState::Reinstalling && PtInRect(&rc_settings_, pt)) return HitSettings;
     return HitNone;
 }
@@ -212,6 +214,10 @@ AppWindow::ChromeHit AppWindow::hit_test_chrome(POINT pt) const
 void AppWindow::activate_chrome(ChromeHit hit)
 {
     switch (hit) {
+    case HitRestart:
+        if (settings_win_->visible()) settings_win_->hide();
+        restart_vm(AfterStop::Restart);
+        break;
     case HitSettings:
         if (settings_win_ && settings_win_->visible()) settings_win_->hide();
         else open_settings(SettingsWindow::Page::General);
@@ -232,29 +238,34 @@ void AppWindow::activate_chrome(ChromeHit hit)
 
 void AppWindow::on_vm_state(VmState next, LPARAM detail)
 {
-    if (reinstall_pending_) {
+    if (after_stop_ != AfterStop::None) {
         if (next == VmState::Stopped) {
-            reinstall_pending_ = false;
+            const bool reinstall = after_stop_ == AfterStop::Reinstall;
+            after_stop_ = AfterStop::None;
             state_ = VmState::Stopped;
-            start_vm(true);
+            start_vm(reinstall);
         }
         return;
     }
 
-    if (state_ == VmState::Reinstalling && next == VmState::Starting) {
-        config_ = AppConfig{};
+    if (state_ == VmState::Reinstalling && next == VmState::Preparing) {
+        config_ = install_config_;
         terminal_->set_font_size(config_.font_size);
     }
     state_ = next;
     switch (next) {
     case VmState::Preparing:
-        terminal_->set_placeholder(L"正在初始化 Debian 13…");
+        terminal_->set_placeholder(L"正在准备 Debian 网络安装…");
         break;
     case VmState::Starting:
         terminal_->set_placeholder(L"正在启动 Debian 13…");
         break;
     case VmState::Stopped:
-        if (detail && detail != ERROR_CANCELLED) error_text_ = session_->failure();
+        if (!detail || detail == ERROR_CANCELLED) {
+            DestroyWindow(window_);
+            return;
+        }
+        error_text_ = session_->failure();
         update_visible_view();
         break;
     default:
@@ -263,13 +274,13 @@ void AppWindow::on_vm_state(VmState next, LPARAM detail)
     refresh_views();
 }
 
-void AppWindow::on_empty_action(EmptyView::Action action)
+void AppWindow::on_error_action(ErrorView::Action action)
 {
     switch (action) {
-    case EmptyView::Action::StartVm:       start_vm(); break;
-    case EmptyView::Action::OpenSettings:  open_settings(SettingsWindow::Page::General); break;
-    case EmptyView::Action::OpenLogs:      open_settings(SettingsWindow::Page::Logs); break;
-    case EmptyView::Action::OpenFolder:    open_path(directory_ + L"\\data"); break;
+    case ErrorView::Action::StartVm:       start_vm(); break;
+    case ErrorView::Action::OpenSettings:  open_settings(SettingsWindow::Page::General); break;
+    case ErrorView::Action::OpenLogs:      open_settings(SettingsWindow::Page::Logs); break;
+    case ErrorView::Action::OpenFolder:    open_path(directory_ + L"\\data"); break;
     }
 }
 
@@ -306,19 +317,7 @@ void AppWindow::paint_chrome()
         }
         lx += ico_sz + px(10);
 
-        const int right_bound = rc_settings_.left - px(16);
-        SIZE name_sz{};
-        {
-            HGDIOBJ prev = SelectObject(dc, font_title_);
-            GetTextExtentPoint32W(dc, debian, ARRAYSIZE(debian) - 1, &name_sz);
-            SelectObject(dc, prev);
-        }
-        const int name_w = std::min<int>(name_sz.cx + px(2), std::max(0, right_bound - lx - px(24)));
-        if (name_w > 0) {
-            theme::draw_text(dc, debian, {lx, 0, lx + name_w, bar_h}, font_title_, theme::text_primary);
-            lx += name_w + px(10);
-        }
-
+        const int right_bound = rc_restart_.left - px(16);
         const COLORREF dot =
             state_ == VmState::Running ? theme::status_ok :
             (state_ == VmState::Preparing || state_ == VmState::Starting ||
@@ -331,14 +330,27 @@ void AppWindow::paint_chrome()
         }
 
         std::wstring sub;
-        if (state_ == VmState::Preparing) sub = L"准备磁盘…";
+        if (state_ == VmState::Preparing) sub = L"安装中…";
+        else if (after_stop_ == AfterStop::Restart) sub = L"重启中…";
         else if (state_ == VmState::Starting) sub = L"启动中…";
         else if (state_ == VmState::Reinstalling) sub = L"重装中…";
-        else if (state_ == VmState::Stopped) sub = error_text_.empty() ? L"已停止" : L"启动失败";
-        else if (!guest_title_.empty() && guest_title_ != debian) sub = guest_title_;
+        else if (state_ == VmState::Running) sub = guest_title_;
 
         if (!sub.empty() && lx < right_bound) {
             theme::draw_text(dc, sub.c_str(), {lx, 0, right_bound, bar_h}, font_sub_, theme::text_muted);
+        }
+
+        if (state_ == VmState::Running) {
+            const bool hov = hover_ == HitRestart;
+            const bool prs = pressed_ == HitRestart;
+            if (hov || prs) {
+                const auto bg = prs ? theme::active_bg : theme::hover_bg;
+                theme::draw_round_rect(dc, rc_restart_, bg, bg, px(6));
+            }
+            const auto col = hov ? theme::text_primary : theme::text_secondary;
+            const int x = rc_restart_.left;
+            theme::draw_icon(dc, theme::Icon::Refresh, {x + px(7), 0, x + px(25), bar_h}, col, dpi_);
+            theme::draw_text(dc, L"重启", {x + px(29), 0, rc_restart_.right, bar_h}, font_title_, col);
         }
 
         // Settings gear icon button
@@ -422,7 +434,7 @@ LRESULT AppWindow::handle(UINT message, WPARAM wp, LPARAM lp)
         };
         terminal_ = std::make_unique<TerminalView>(window_, dpi_, config_.font_size, std::move(tcb));
 
-        empty_view_ = std::make_unique<EmptyView>(window_, dpi_, [this](EmptyView::Action a) { on_empty_action(a); });
+        error_view_ = std::make_unique<ErrorView>(window_, dpi_, [this](ErrorView::Action a) { on_error_action(a); });
 
         SettingsWindow::Callbacks swcb{};
         swcb.on_closed = [this] {
@@ -440,7 +452,10 @@ LRESULT AppWindow::handle(UINT message, WPARAM wp, LPARAM lp)
         };
         swcb.on_open_data_folder = [this] { open_path(directory_ + L"\\data"); };
         swcb.on_open_logs_folder = [this] { open_path(session_->log_folder()); };
-        swcb.on_reinstall = [this] { reinstall_debian(); };
+        swcb.on_reinstall = [this](AppConfig draft) {
+            install_config_ = draft;
+            restart_vm(AfterStop::Reinstall);
+        };
         settings_win_ = std::make_unique<SettingsWindow>(window_, dpi_, session_->log_folder(), std::move(swcb));
 
         SetWindowPos(window_, nullptr, 0, 0, 0, 0,
@@ -588,9 +603,33 @@ LRESULT AppWindow::handle(UINT message, WPARAM wp, LPARAM lp)
         on_vm_state(static_cast<VmState>(wp), lp);
         return 0;
 
+    case VM_INSTALL_PROGRESS: {
+        if (after_stop_ != AfterStop::None) return 0;
+        std::wstring label;
+        const auto phase = static_cast<InstallPhase>(wp);
+        switch (phase) {
+        case InstallPhase::Checking: label = L"正在获取 Debian 官方校验清单…"; break;
+        case InstallPhase::Kernel: label = L"正在下载 Debian 内核…"; break;
+        case InstallPhase::Initrd: label = L"正在下载 Debian 安装程序…"; break;
+        case InstallPhase::Network: label = L"正在启动安装程序并下载组件…"; break;
+        case InstallPhase::Partitioning: label = L"正在初始化新系统盘…"; break;
+        case InstallPhase::Base: label = L"正在下载并安装 Debian 基础系统…"; break;
+        case InstallPhase::Packages: label = L"正在配置软件包…"; break;
+        case InstallPhase::Finishing: label = L"正在完成系统配置…"; break;
+        }
+        if (phase >= InstallPhase::Network) {
+            label += L"  " + std::to_wstring(lp / 60) + (lp % 60 < 10 ? L":0" : L":") +
+                     std::to_wstring(lp % 60);
+        } else if (lp) {
+            label += L"  " + std::to_wstring(lp) + L" MiB";
+        }
+        terminal_->set_placeholder(std::move(label));
+        return 0;
+    }
+
     case VM_CONSOLE_OUTPUT: {
         std::string chunk;
-        if (session_ && session_->take_console_output(chunk) && !reinstall_pending_) {
+        if (session_ && session_->take_console_output(chunk) && after_stop_ == AfterStop::None) {
             terminal_->append(chunk.data(), chunk.size());
         }
         return 0;

@@ -20,9 +20,23 @@ def sha256(path):
     return digest.hexdigest()
 
 
-def package(version, runtime, image, output):
+def create_installer(stage):
+    guest = ROOT / "images" / "debian"
+    # This file contains QCOW2 metadata only, without an installed OS.
+    subprocess.run(["qemu-img", "create", "-f", "qcow2", stage / "empty.qcow2", "16G"], check=True)
+    inputs = {"preseed.cfg": "preseed.cfg", "kapsel-setup": "setup",
+              "kapsel-getty": "serial-getty.conf"}
+    with tempfile.TemporaryDirectory() as work:
+        for name, source in inputs.items():
+            shutil.copyfile(guest / source, Path(work) / name)
+        with (stage / "setup.cpio").open("wb") as out:
+            subprocess.run(["cpio", "--quiet", "-o", "-H", "newc", "--owner=0:0"], cwd=work,
+                           input="".join(f"{name}\n" for name in inputs).encode(), stdout=out, check=True)
+
+
+def package(version, runtime, output):
     for path in (runtime / "qemu-system-x86_64.exe",
-                 runtime / "firmware" / "bios-256k.bin", image):
+                 runtime / "firmware" / "bios-256k.bin", runtime / "firmware" / "linuxboot_dma.bin"):
         if not path.is_file():
             raise SystemExit(f"Missing build input: {path}")
 
@@ -32,19 +46,14 @@ def package(version, runtime, image, output):
         stage = work / "Kapsel"
         configure = ["cmake", "-S", str(ROOT), "-B", str(build), "-G", "Ninja",
                      f"-DCMAKE_TOOLCHAIN_FILE={WINDOWS / 'mingw-x64.cmake'}",
-                     "-DCMAKE_BUILD_TYPE=Release", f"-DKAPSEL_VERSION={version}",
-                     f"-DKAPSEL_DEBIAN_SHA256={sha256(image)}"]
+                     "-DCMAKE_BUILD_TYPE=Release", f"-DKAPSEL_VERSION={version}"]
         subprocess.run(configure, check=True)
         subprocess.run(["cmake", "--build", build], check=True)
         subprocess.run(["cmake", "--install", build, "--prefix", stage, "--strip"], check=True)
 
         shutil.copytree(runtime, stage / "runtime", dirs_exist_ok=True)
         shutil.copy2(WINDOWS / "qemu-system-x86_64.exe.manifest", stage / "runtime")
-        (stage / "images").mkdir()
-        shutil.copy2(image, stage / "images" / "debian.qcow2")
-        sources = image.with_suffix(".packages")
-        if sources.is_file():
-            shutil.copy2(sources, stage / "images" / "debian.packages")
+        create_installer(stage / "runtime")
         shutil.copy2(ROOT / "README.md", stage)
 
         output.mkdir(parents=True, exist_ok=True)
@@ -62,7 +71,6 @@ def package(version, runtime, image, output):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Build the Kapsel portable Windows x64 ZIP.")
     parser.add_argument("--qemu-runtime", type=Path, required=True)
-    parser.add_argument("--debian-image", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--version", default=DEVELOPMENT_VERSION)
     args = parser.parse_args()
@@ -70,5 +78,4 @@ if __name__ == "__main__":
     if args.version != DEVELOPMENT_VERSION and (not version or version[2] > 65535):
         parser.error("--version must be YYYY.M.N with N from 1 to 65535, or 0.0.0-dev")
     output = args.output_dir or Path(tempfile.mkdtemp(prefix="kapsel-build-"))
-    print(package(args.version, args.qemu_runtime.resolve(), args.debian_image.resolve(),
-                  output.resolve()))
+    print(package(args.version, args.qemu_runtime.resolve(), output.resolve()))

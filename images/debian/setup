@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+cd /target
+in-target passwd -l root
+mkdir -p etc/systemd/system/serial-getty@hvc0.service.d etc/default/grub.d
+cp /kapsel-getty etc/systemd/system/serial-getty@hvc0.service.d/autologin.conf
+in-target systemctl enable serial-getty@hvc0.service
+echo 'GRUB_CMDLINE_LINUX="console=hvc0"' > etc/default/grub.d/kapsel.cfg
+in-target update-grub
+sync
+echo KAPSEL_INSTALL_OK > /dev/ttyS1

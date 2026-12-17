@@ -10,14 +10,14 @@
 
 class SettingsWindow {
 public:
-    enum class Page { General, Hardware, Logs };
+    enum class Page { General, Hardware, Logs, Reinstall };
 
     struct Callbacks {
         std::function<void()> on_closed;
         std::function<bool(const AppConfig&)> on_change;
         std::function<void()> on_open_data_folder;
         std::function<void()> on_open_logs_folder;
-        std::function<void()> on_reinstall;
+        std::function<void(AppConfig)> on_reinstall;
     };
 
     SettingsWindow(HWND owner, unsigned dpi, std::wstring log_folder, Callbacks callbacks);
@@ -45,10 +45,6 @@ private:
         CancelReinstall,
         CpuMinus,
         CpuPlus,
-        Mem512,
-        Mem1024,
-        Mem2048,
-        Mem4096,
         MemMinus,
         MemPlus,
         WhpxToggle,
@@ -59,6 +55,7 @@ private:
         LogFile0,
         LogFile1,
         LogFile2,
+        LogFile3,
         LogRefresh,
         LogCopy,
         LogOpenDir,
@@ -76,6 +73,7 @@ private:
     void load_log_file();
     void copy_logs();
     void activate(Ctrl id);
+    void draw_button(HDC dc, Ctrl id, int right, int top, const wchar_t* text, bool danger);
     Ctrl hit_test(POINT pt) const;
     void paint();
     void paint_hardware(HDC dc, const RECT& pane);
@@ -93,7 +91,7 @@ private:
     bool saved_hint_ = false;
     bool save_failed_ = false;
     bool copied_hint_ = false;
-    bool confirm_reinstall_ = false;
+    AppConfig install_config_;
     Page page_ = Page::General;
 
     HFONT font_title_{};

@@ -11,6 +11,7 @@ enum class VmState { Preparing, Reinstalling, Starting, Running, Stopped };
 
 inline constexpr UINT VM_STATE_MESSAGE = WM_APP + 1;
 inline constexpr UINT VM_CONSOLE_OUTPUT = WM_APP + 2;
+inline constexpr UINT VM_INSTALL_PROGRESS = WM_APP + 3;
 inline constexpr UINT KAPSEL_ACTIVATE_WINDOW = WM_APP + 5;
 
 class VmSession {

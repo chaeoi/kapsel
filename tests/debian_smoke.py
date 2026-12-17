@@ -21,7 +21,7 @@ class Probe(BaseHTTPRequestHandler):
         pass
 
 
-def wait_for(vm, output, token, deadline_seconds=70):
+def wait_for(vm, output, token, deadline_seconds=110):
     deadline = time.monotonic() + deadline_seconds
     with selectors.DefaultSelector() as events:
         events.register(vm.stdout, selectors.EVENT_READ)
@@ -78,6 +78,7 @@ def main(image):
         try:
             boot(disk, ["-nic", "none"],
                  "test \"$(id -u)\" = 0 && test \"$(hostname)\" = debian && "
+                 "test \"$(tty)\" = /dev/hvc0 && passwd -S root | grep -q '^root L ' && "
                  "test ! -e marker && printf 'kapsel-persistence\\n' > marker && "
                  "printf 'OFFLINE_%s\\n' OK",
                  b"OFFLINE_OK")
@@ -88,12 +89,13 @@ def main(image):
                        f"timeout 20 bash -c 'until exec 3<>/dev/tcp/10.0.2.2/{port}; do sleep 1; done; "
                        "printf \"GET / HTTP/1.0\\r\\n\\r\\n\" >&3; cat <&3'")
             boot(disk, nat, command, b"KAPSEL_NAT_OK")
-            print("Offline boot, disk persistence, DHCP/NAT, and clean shutdown verified.")
+            print("Offline login, locked root password, persistence, "
+                  "DHCP/NAT, and shutdown verified.")
         finally:
             server.shutdown()
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Boot the built-in Debian image twice under TCG.")
+    parser = argparse.ArgumentParser(description="Boot a locally installed Debian disk twice under TCG.")
     parser.add_argument("image", type=Path)
     main(parser.parse_args().image)

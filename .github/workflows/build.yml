@@ -42,7 +42,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             cmake ninja-build g++-mingw-w64-x86-64-win32 binutils-mingw-w64-x86-64 \
-            pkg-config python3-venv zstd debootstrap grub-pc-bin grub2-common \
+            pkg-config python3-venv zstd cpio \
             qemu-system-x86 qemu-utils
 
       - name: Build the QEMU runtime
@@ -54,16 +54,9 @@ jobs:
             --work-dir "$RUNNER_TEMP/qemu" --output-dir "$RUNNER_TEMP/runtime" \
             --source-output "$RUNNER_TEMP/kapsel-artifacts/Kapsel-$VERSION-qemu-source.tar.xz"
 
-      - name: Build the offline Debian image
+      - name: Test versioning
         if: steps.version.outputs.version != ''
-        run: |
-          sudo tools/build_debian_image.sh "$RUNNER_TEMP/debian.qcow2"
-
-      - name: Test versioning and guest boot
-        if: steps.version.outputs.version != ''
-        run: |
-          python3 -m unittest discover -s tests -v
-          python3 tests/debian_smoke.py "$RUNNER_TEMP/debian.qcow2"
+        run: python3 -m unittest discover -s tests -v
 
       - name: Verify the portable package
         if: steps.version.outputs.version != ''
@@ -71,7 +64,7 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           python3 tools/package.py --version "$VERSION" \
-            --qemu-runtime "$RUNNER_TEMP/runtime" --debian-image "$RUNNER_TEMP/debian.qcow2" \
+            --qemu-runtime "$RUNNER_TEMP/runtime" \
             --output-dir "$RUNNER_TEMP/kapsel-artifacts"
           cd "$RUNNER_TEMP/kapsel-artifacts"
           sha256sum --check SHA256SUMS

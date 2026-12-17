@@ -1,7 +1,7 @@
 #include "vm_session.h"
 #include "qmp_client.h"
+#include "debian_installer.h"
 #include "diagnostics/session_log.h"
-#include "version.h"
 
 #include <bcrypt.h>
 #include <algorithm>
@@ -79,12 +79,6 @@ bool qcow2_header(const std::wstring& path)
            header[2] == 'I' && header[3] == 0xfb;
 }
 
-DWORD CALLBACK copy_progress(LARGE_INTEGER, LARGE_INTEGER, LARGE_INTEGER, LARGE_INTEGER,
-                             DWORD, DWORD, HANDLE, HANDLE, LPVOID cancel)
-{
-    return WaitForSingleObject(cancel, 0) == WAIT_OBJECT_0 ? PROGRESS_CANCEL : PROGRESS_CONTINUE;
-}
-
 std::wstring pipe_prefix()
 {
     unsigned char entropy[16];
@@ -137,76 +131,51 @@ private:
     bool booting_disk_ = false;
 };
 
-DWORD verify_debian_disk(const std::wstring& path, HANDLE cancel)
+DWORD run_installer(const std::wstring& directory, const std::wstring& name,
+                    HWND window, HANDLE cancel, HANDLE log, HANDLE input,
+                    const AppConfig& config, std::wstring& error)
 {
-    if (!qcow2_header(path)) return ERROR_BAD_FORMAT;
-    constexpr std::string_view expected = KAPSEL_DEBIAN_SHA256;
-    if (expected.empty()) return ERROR_SUCCESS; // Standalone builds have no packaged image.
-
-    Handle file(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                            OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
-    if (!file.valid()) return GetLastError();
-
-    BCRYPT_ALG_HANDLE algorithm{};
-    BCRYPT_HASH_HANDLE hash{};
-    if (BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0)
-        return ERROR_GEN_FAILURE;
-    DWORD result = ERROR_GEN_FAILURE;
-    if (BCryptCreateHash(algorithm, &hash, nullptr, 0, nullptr, 0, 0) >= 0) {
-        std::vector<unsigned char> buffer(256 * 1024);
-        for (;;) {
-            if (WaitForSingleObject(cancel, 0) == WAIT_OBJECT_0) {
-                result = ERROR_CANCELLED;
-                break;
+    const auto relative = L"data/" + name;
+    const auto temp = directory + L"\\" + relative;
+    const auto output = directory + L"\\data\\logs\\install.log";
+    const auto marker = temp + L".ok";
+    DWORD status = prepare_installer(directory, temp, window, cancel);
+    if (status) {
+        error = status == ERROR_CRC ? L"Debian 安装文件校验失败，请重试。" :
+            L"未能下载或准备安装程序。请检查 deb.debian.org 的连接和本地存储空间。";
+    } else if (!CopyFileW((directory + L"\\runtime\\empty.qcow2").c_str(), temp.c_str(), TRUE)) {
+        status = GetLastError();
+        error = L"无法创建临时系统盘，请检查程序文件和 data 目录权限。";
+    } else if (WaitForSingleObject(cancel, 0) != WAIT_OBJECT_0) {
+        // An interrupted install must not leave a bootable-looking system disk.
+        std::vector<std::wstring> args = {
+            L"-L", L"runtime/firmware", L"-machine", L"q35", L"-smp", L"2", L"-m", L"1024",
+            L"-no-user-config", L"-nodefaults", L"-no-reboot", L"-display", L"none", L"-vga", L"none",
+            L"-monitor", L"none", L"-serial", L"file:data/logs/install.log",
+            L"-serial", L"file:" + relative + L".ok",
+            L"-netdev", L"user,id=nat", L"-device", L"virtio-net-pci,netdev=nat,addr=0x3,romfile=",
+            L"-drive", L"file=" + relative + L",if=virtio,format=qcow2",
+            L"-kernel", relative + L".linux", L"-initrd", relative + L".initrd",
+            L"-append", L"priority=critical console=ttyS0,115200n8 DEBIAN_FRONTEND=text fb=false ---"};
+        if (config.whpx) args.insert(args.end(), {L"-accel", L"whpx"});
+        args.insert(args.end(), {L"-accel", L"tcg"});
+        Handle process(run_process(directory, L"runtime\\qemu-system-x86_64.exe", args, log, input));
+        if (!process.valid()) {
+            status = GetLastError();
+        } else {
+            status = wait_for_installer(process, window, cancel, output, marker);
+            if (WaitForSingleObject(process, 0) == WAIT_TIMEOUT) {
+                TerminateProcess(process, 1);
+                WaitForSingleObject(process, 3000);
             }
-            DWORD count = 0;
-            if (!ReadFile(file, buffer.data(), static_cast<DWORD>(buffer.size()), &count, nullptr)) {
-                result = GetLastError();
-                break;
-            }
-            if (!count) {
-                unsigned char digest[32];
-                if (BCryptFinishHash(hash, digest, sizeof(digest), 0) < 0) break;
-                constexpr char hex[] = "0123456789abcdef";
-                std::string actual;
-                for (auto byte : digest) {
-                    actual += hex[byte >> 4];
-                    actual += hex[byte & 15];
-                }
-                result = actual == expected ? ERROR_SUCCESS : ERROR_CRC;
-                break;
-            }
-            if (BCryptHashData(hash, buffer.data(), count, 0) < 0) break;
         }
-        BCryptDestroyHash(hash);
+        if (status) error = L"Debian 自动安装失败，请检查网络和运行日志中的 install.log。";
     }
-    BCryptCloseAlgorithmProvider(algorithm, 0);
-    return result;
-}
-
-DWORD prepare_disk(const std::wstring& seed, const std::wstring& disk,
-                   const std::wstring& temporary, HANDLE cancel, bool reinstall)
-{
-    if (!CopyFileExW(seed.c_str(), temporary.c_str(), copy_progress, cancel,
-                     nullptr, COPY_FILE_FAIL_IF_EXISTS)) {
-        const DWORD error = GetLastError();
-        if (error != ERROR_FILE_EXISTS && error != ERROR_ALREADY_EXISTS)
-            DeleteFileW(temporary.c_str());
-        return error;
-    }
-
-    // Only the final same-directory rename may replace a user's working disk.
-    DWORD result = ERROR_SUCCESS;
-    if (!SetFileAttributesW(temporary.c_str(), FILE_ATTRIBUTE_NORMAL))
-        result = GetLastError();
-    else
-        result = verify_debian_disk(temporary, cancel);
-    if (WaitForSingleObject(cancel, 0) == WAIT_OBJECT_0) result = ERROR_CANCELLED;
-    const DWORD flags = MOVEFILE_WRITE_THROUGH | (reinstall ? MOVEFILE_REPLACE_EXISTING : 0);
-    if (result == ERROR_SUCCESS && !MoveFileExW(temporary.c_str(), disk.c_str(), flags))
-        result = GetLastError();
-    if (result != ERROR_SUCCESS) DeleteFileW(temporary.c_str());
-    return result;
+    DeleteFileW((temp + L".linux").c_str());
+    DeleteFileW((temp + L".initrd").c_str());
+    DeleteFileW(marker.c_str());
+    if (WaitForSingleObject(cancel, 0) == WAIT_OBJECT_0) return ERROR_CANCELLED;
+    return status;
 }
 
 struct ConsolePumpContext {
@@ -368,7 +337,7 @@ bool VmSession::start(AppConfig config, uint16_t cols, uint16_t rows, bool reins
     failure_.clear();
     ReleaseSRWLockExclusive(&failure_lock_);
 
-    config_ = reinstall ? AppConfig{} : config;
+    config_ = config;
     reinstall_ = reinstall;
     thread_ = CreateThread(nullptr, 0, worker_entry, this, 0, nullptr);
     return thread_ != nullptr;
@@ -476,7 +445,6 @@ DWORD VmSession::worker()
         return 0;
     }
     const auto disk_path = folder + L"\\system.qcow2";
-    const auto seed_path = directory_ + L"\\images\\debian.qcow2";
     std::wstring error;
     diagnostics.write(LogLevel::Info, reinstall_ ? "Reinstalling Debian 13" : "Starting Debian 13");
     diagnostics.write(LogLevel::Debug, "vCPUs=" + std::to_string(config_.cpus) +
@@ -485,6 +453,36 @@ DWORD VmSession::worker()
 
     const auto execute = [&]() -> DWORD {
         if (WaitForSingleObject(abort_, 0) == WAIT_OBJECT_0) return ERROR_CANCELLED;
+        if (reinstall_) {
+            // The session lock covers both reset and the ordinary first boot below.
+            if (!DeleteFileW(disk_path.c_str())) {
+                const DWORD code = GetLastError();
+                if (code != ERROR_FILE_NOT_FOUND) {
+                    error = L"无法删除旧系统盘。请检查 data/system.qcow2 的写入权限和文件占用。";
+                    return code;
+                }
+            }
+            diagnostics.write(LogLevel::Info, "Reset: no previous system disk");
+            if (!DeleteFileW((folder + L"\\config.ini").c_str())) {
+                const DWORD code = GetLastError();
+                if (code != ERROR_FILE_NOT_FOUND) {
+                    error = L"系统盘已清空，但无法重置 data/config.ini。请检查文件权限。";
+                    return code;
+                }
+            }
+            const AppConfig defaults{};
+            if ((config_.cpus != defaults.cpus || config_.memory_mib != defaults.memory_mib ||
+                 config_.whpx != defaults.whpx) && !write_config(directory_, config_)) {
+                error = L"系统盘已清空，但无法保存新的硬件设置。请检查 data 目录权限。";
+                return ERROR_WRITE_FAULT;
+            }
+        }
+        const bool initialize = !file_exists(disk_path);
+        if (reinstall_ && !initialize) {
+            error = L"系统盘仍在使用，无法重新初始化。请关闭占用它的程序后重试。";
+            return ERROR_SHARING_VIOLATION;
+        }
+        if (initialize) state(VmState::Preparing);
         const auto qemu_log = logs + L"\\qemu.log";
         MoveFileExW(qemu_log.c_str(), (logs + L"\\qemu.previous.log").c_str(), MOVEFILE_REPLACE_EXISTING);
         Handle log(CreateFileW(qemu_log.c_str(), GENERIC_WRITE,
@@ -497,43 +495,22 @@ DWORD VmSession::worker()
 
         const std::wstring pipe = pipe_prefix();
         if (pipe.empty()) return ERROR_GEN_FAILURE;
-        if (reinstall_ || !file_exists(disk_path)) {
-            if (!file_exists(seed_path)) {
-                error = L"找不到 images/debian.qcow2。请从便携包中重新解压该文件。";
-                return ERROR_FILE_NOT_FOUND;
+        if (initialize) {
+            diagnostics.write(LogLevel::Info, "Starting official Debian network installer");
+            const auto name = pipe + L".partial";
+            const auto temp = folder + L"\\" + name;
+            DWORD result = run_installer(directory_, name, window_, abort_, log, input, config_, error);
+            if (!result && !qcow2_header(temp)) result = ERROR_BAD_FORMAT;
+            if (!result && WaitForSingleObject(abort_, 0) == WAIT_OBJECT_0) result = ERROR_CANCELLED;
+            if (!result && !MoveFileExW(temp.c_str(), disk_path.c_str(), MOVEFILE_WRITE_THROUGH)) {
+                result = GetLastError();
+                error = L"无法保存新系统盘，请检查 data 目录权限和文件占用。";
             }
-            // Check that settings can be reset before replacing the disk.
-            const auto config_path = folder + L"\\config.ini";
-            Handle settings(reinstall_ ? CreateFileW(config_path.c_str(), DELETE, FILE_SHARE_READ,
-                nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr) : nullptr);
-            if (reinstall_ && !settings.valid() && GetLastError() != ERROR_FILE_NOT_FOUND) {
-                const DWORD code = GetLastError();
-                error = L"无法重装。请检查 data/config.ini 的写入权限及文件占用情况。";
-                return code;
-            }
-            if (!reinstall_) state(VmState::Preparing);
-            diagnostics.write(LogLevel::Info, "Copying and verifying the bundled Debian disk");
-            const DWORD result = prepare_disk(seed_path, disk_path, folder + L"\\" + pipe + L".partial",
-                                              abort_, reinstall_);
-            if (result != ERROR_SUCCESS) {
-                if (result == ERROR_BAD_FORMAT || result == ERROR_CRC)
-                    error = L"内置 Debian 文件校验失败。请重新解压原版便携包。";
-                else if (result == ERROR_DISK_FULL)
-                    error = L"磁盘空间不足，无法创建 Debian 系统盘。请清理空间后重试。";
-                else
-                    error = L"无法创建 Debian 系统盘。请检查 data 目录的写入权限及文件占用情况。";
+            if (result) {
+                DeleteFileW(temp.c_str());
                 return result;
             }
-            if (reinstall_) {
-                FILE_DISPOSITION_INFO remove{TRUE};
-                if (settings.valid() && !SetFileInformationByHandle(settings, FileDispositionInfo,
-                                                                     &remove, sizeof(remove))) {
-                    const DWORD code = GetLastError();
-                    error = L"Debian 已重装，但无法恢复默认设置。请检查 data/config.ini 的写入权限。";
-                    return code;
-                }
-                diagnostics.write(LogLevel::Info, "Debian reinstalled with default settings");
-            }
+            diagnostics.write(LogLevel::Info, "Debian installed");
         } else if (!qcow2_header(disk_path)) {
             error = L"无法读取 data/system.qcow2。请检查系统盘，或在设置中重装 Debian。";
             return ERROR_BAD_FORMAT;

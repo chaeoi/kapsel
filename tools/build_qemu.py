@@ -108,7 +108,7 @@ def build(work, output, jobs, source_output):
     output.mkdir(parents=True, exist_ok=True)
     firmware = output / "firmware"
     firmware.mkdir(exist_ok=True)
-    for name in ("bios-256k.bin", "kvmvapic.bin"):
+    for name in ("bios-256k.bin", "kvmvapic.bin", "linuxboot_dma.bin"):
         shutil.copy2(qemu_dir / "pc-bios" / name, firmware)
     for name in ("COPYING", "COPYING.LIB"):
         shutil.copy2(qemu_dir / name, output)
