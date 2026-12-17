@@ -45,6 +45,7 @@ void AppWindow::set_dpi(unsigned dpi)
     if (terminal_) terminal_->set_dpi(dpi_);
     if (error_view_) error_view_->set_dpi(dpi_);
     if (settings_win_) settings_win_->set_dpi(dpi_);
+    if (setup_win_) setup_win_->set_dpi(dpi_);
 }
 
 bool AppWindow::create(HINSTANCE instance, const wchar_t* window_class, int show_cmd)
@@ -80,7 +81,13 @@ bool AppWindow::create(HINSTANCE instance, const wchar_t* window_class, int show
 
     ShowWindow(window_, show_cmd ? show_cmd : SW_SHOWNORMAL);
     UpdateWindow(window_);
-    start_vm();
+    if (disk_installed()) {
+        start_vm();
+    } else {
+        terminal_->reset();
+        terminal_->set_placeholder(L"请完成配置以安装 Debian 13");
+        open_setup(SetupWindow::Mode::Initial);
+    }
     return true;
 }
 
@@ -142,9 +149,50 @@ void AppWindow::restart_vm(AfterStop action)
 void AppWindow::open_settings(SettingsWindow::Page page)
 {
     if (!settings_win_ || state_ == VmState::Reinstalling) return;
+    if (setup_win_ && setup_win_->visible()) return;
     settings_win_->set_state(config_, state_ != VmState::Stopped);
     settings_win_->show(page);
     InvalidateRect(window_, nullptr, FALSE);
+}
+
+bool AppWindow::disk_installed() const
+{
+    const std::wstring path = directory_ + L"\\data\\system.qcow2";
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+void AppWindow::open_setup(SetupWindow::Mode mode)
+{
+    if (!setup_win_ || state_ == VmState::Reinstalling || after_stop_ != AfterStop::None) return;
+    setup_mode_ = mode;
+    if (settings_win_ && settings_win_->visible()) settings_win_->hide();
+    setup_win_->show(mode);
+    InvalidateRect(window_, nullptr, FALSE);
+}
+
+void AppWindow::on_setup_confirm(const AppConfig& config)
+{
+    InvalidateRect(window_, nullptr, FALSE);
+    if (setup_mode_ == SetupWindow::Mode::Initial) {
+        if (state_ != VmState::Stopped) return;
+        config_ = config;
+        write_config(directory_, config_);
+        start_vm(false);
+    } else {
+        install_config_ = config;
+        restart_vm(AfterStop::Reinstall);
+    }
+}
+
+void AppWindow::on_setup_cancel()
+{
+    if (setup_mode_ == SetupWindow::Mode::Initial && state_ == VmState::Stopped) {
+        SendMessageW(window_, WM_CLOSE, 0, 0);
+        return;
+    }
+    InvalidateRect(window_, nullptr, FALSE);
+    focus_active_view();
 }
 
 void AppWindow::update_visible_view()
@@ -158,6 +206,7 @@ void AppWindow::update_visible_view()
 void AppWindow::focus_active_view()
 {
     if (settings_win_ && GetActiveWindow() == settings_win_->handle()) return;
+    if (setup_win_ && GetActiveWindow() == setup_win_->handle()) return;
     if (state_ != VmState::Stopped && terminal_) SetFocus(terminal_->handle());
     else if (error_view_) SetFocus(error_view_->handle());
 }
@@ -190,15 +239,18 @@ void AppWindow::update_chrome_rects(const RECT& client)
 {
     const int bar_h = title_bar_height();
     const int cap_w = px(46);
-    const int tool_w = px(38);
+    const int tool_w = px(32);
+    const int tool_h = px(30);
+    const int gap = px(4);
 
     rc_close_ = {client.right - cap_w, 0, client.right, bar_h};
     rc_max_   = {rc_close_.left - cap_w, 0, rc_close_.left, bar_h};
     rc_min_   = {rc_max_.left - cap_w, 0, rc_max_.left, bar_h};
 
-    const int rx = rc_min_.left - px(8);
-    rc_settings_ = {rx - tool_w, px(4), rx, bar_h - px(4)};
-    rc_restart_ = {rc_settings_.left - px(70), px(4), rc_settings_.left - px(4), bar_h - px(4)};
+    const int cy = (bar_h - tool_h) / 2;
+    const int rx = rc_min_.left - px(10);
+    rc_settings_ = {rx - tool_w, cy, rx, cy + tool_h};
+    rc_restart_ = {rc_settings_.left - gap - tool_w, cy, rc_settings_.left - gap, cy + tool_h};
 }
 
 AppWindow::ChromeHit AppWindow::hit_test_chrome(POINT pt) const
@@ -206,6 +258,7 @@ AppWindow::ChromeHit AppWindow::hit_test_chrome(POINT pt) const
     if (PtInRect(&rc_close_, pt)) return HitClose;
     if (PtInRect(&rc_max_, pt)) return HitMax;
     if (PtInRect(&rc_min_, pt)) return HitMin;
+    if (setup_win_ && setup_win_->visible()) return HitNone;
     if (state_ == VmState::Running && PtInRect(&rc_restart_, pt)) return HitRestart;
     if (state_ != VmState::Reinstalling && PtInRect(&rc_settings_, pt)) return HitSettings;
     return HitNone;
@@ -317,7 +370,7 @@ void AppWindow::paint_chrome()
         }
         lx += ico_sz + px(10);
 
-        const int right_bound = rc_restart_.left - px(16);
+        const int right_bound = rc_restart_.left - px(12);
         const COLORREF dot =
             state_ == VmState::Running ? theme::status_ok :
             (state_ == VmState::Preparing || state_ == VmState::Starting ||
@@ -344,13 +397,12 @@ void AppWindow::paint_chrome()
             const bool hov = hover_ == HitRestart;
             const bool prs = pressed_ == HitRestart;
             if (hov || prs) {
-                const auto bg = prs ? theme::active_bg : theme::hover_bg;
-                theme::draw_round_rect(dc, rc_restart_, bg, bg, px(6));
+                theme::draw_round_rect(dc, rc_restart_,
+                                       prs ? theme::active_bg : theme::hover_bg,
+                                       prs ? theme::border_strong : theme::border_subtle, px(7));
             }
-            const auto col = hov ? theme::text_primary : theme::text_secondary;
-            const int x = rc_restart_.left;
-            theme::draw_icon(dc, theme::Icon::Refresh, {x + px(7), 0, x + px(25), bar_h}, col, dpi_);
-            theme::draw_text(dc, L"重启", {x + px(29), 0, rc_restart_.right, bar_h}, font_title_, col);
+            theme::draw_icon(dc, theme::Icon::Refresh, rc_restart_,
+                             hov || prs ? theme::text_primary : theme::text_secondary, dpi_);
         }
 
         // Settings gear icon button
@@ -361,7 +413,7 @@ void AppWindow::paint_chrome()
             if (hov || prs || open) {
                 theme::draw_round_rect(dc, rc_settings_,
                                        (prs || open) ? theme::active_bg : theme::hover_bg,
-                                       open ? theme::border_strong : theme::hover_bg, px(6));
+                                       (prs || open) ? theme::border_strong : theme::border_subtle, px(7));
             }
             const COLORREF col = state_ == VmState::Reinstalling ? theme::text_muted :
                                  open ? theme::accent : hov ? theme::text_primary : theme::text_secondary;
@@ -369,7 +421,7 @@ void AppWindow::paint_chrome()
         }
 
         // Subtle separator + native caption controls
-        theme::draw_vline(dc, rc_min_.left - px(2), px(10), bar_h - px(10), theme::border_subtle);
+        theme::draw_vline(dc, rc_min_.left - px(4), px(10), bar_h - px(10), theme::border_subtle);
         auto draw_cap = [&](ChromeHit id, const RECT& r, theme::Icon icon, bool is_close = false) {
             const bool hov = hover_ == id;
             const bool prs = pressed_ == id;
@@ -452,11 +504,13 @@ LRESULT AppWindow::handle(UINT message, WPARAM wp, LPARAM lp)
         };
         swcb.on_open_data_folder = [this] { open_path(directory_ + L"\\data"); };
         swcb.on_open_logs_folder = [this] { open_path(session_->log_folder()); };
-        swcb.on_reinstall = [this](AppConfig draft) {
-            install_config_ = draft;
-            restart_vm(AfterStop::Reinstall);
-        };
+        swcb.on_reinstall = [this] { open_setup(SetupWindow::Mode::Reinstall); };
         settings_win_ = std::make_unique<SettingsWindow>(window_, dpi_, session_->log_folder(), std::move(swcb));
+
+        SetupWindow::Callbacks suwcb{};
+        suwcb.on_confirm = [this](const AppConfig& config) { on_setup_confirm(config); };
+        suwcb.on_cancel = [this] { on_setup_cancel(); };
+        setup_win_ = std::make_unique<SetupWindow>(window_, dpi_, std::move(suwcb));
 
         SetWindowPos(window_, nullptr, 0, 0, 0, 0,
                      SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -637,6 +691,7 @@ LRESULT AppWindow::handle(UINT message, WPARAM wp, LPARAM lp)
 
     case WM_CLOSE:
         ShowWindow(window_, SW_HIDE);
+        if (setup_win_) setup_win_->hide();
         session_->stop();
         DestroyWindow(window_);
         return 0;

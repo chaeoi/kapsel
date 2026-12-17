@@ -63,6 +63,8 @@ AppConfig read_config(const std::wstring& directory)
     if (cpus >= 1 && cpus <= 64) cfg.cpus = cpus;
     const unsigned mem = GetPrivateProfileIntW(sec_hw, L"memory_mib", cfg.memory_mib, path.c_str());
     if (mem >= 256 && mem <= 262144) cfg.memory_mib = mem;
+    const unsigned disk = GetPrivateProfileIntW(sec_hw, L"disk_gib", cfg.disk_gib, path.c_str());
+    if (disk >= kMinDiskGib && disk <= kMaxDiskGib) cfg.disk_gib = disk;
     cfg.whpx = GetPrivateProfileIntW(sec_hw, L"whpx", 0, path.c_str()) == 1;
     cfg.debug = GetPrivateProfileIntW(sec_hw, L"debug_log", 0, path.c_str()) == 1;
 
@@ -79,10 +81,12 @@ bool write_config(const std::wstring& directory, const AppConfig& config)
 
     const auto cpus = std::to_wstring(std::clamp(config.cpus, 1u, 64u));
     const auto mem  = std::to_wstring(std::clamp(config.memory_mib, 256u, 262144u));
+    const auto disk = std::to_wstring(std::clamp(config.disk_gib, kMinDiskGib, kMaxDiskGib));
     const auto font = std::to_wstring(std::clamp(config.font_size, 8u, 24u));
 
     return WritePrivateProfileStringW(sec_hw, L"cpus", cpus.c_str(), path.c_str()) &&
            WritePrivateProfileStringW(sec_hw, L"memory_mib", mem.c_str(), path.c_str()) &&
+           WritePrivateProfileStringW(sec_hw, L"disk_gib", disk.c_str(), path.c_str()) &&
            WritePrivateProfileStringW(sec_hw, L"whpx", config.whpx ? L"1" : L"0", path.c_str()) &&
            WritePrivateProfileStringW(sec_hw, L"debug_log", config.debug ? L"1" : L"0", path.c_str()) &&
            WritePrivateProfileStringW(sec_ui, L"font_size", font.c_str(), path.c_str());

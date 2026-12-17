@@ -10,14 +10,14 @@
 
 class SettingsWindow {
 public:
-    enum class Page { General, Hardware, Logs, Reinstall };
+    enum class Page { General, Hardware, Logs };
 
     struct Callbacks {
         std::function<void()> on_closed;
         std::function<bool(const AppConfig&)> on_change;
         std::function<void()> on_open_data_folder;
         std::function<void()> on_open_logs_folder;
-        std::function<void(AppConfig)> on_reinstall;
+        std::function<void()> on_reinstall;
     };
 
     SettingsWindow(HWND owner, unsigned dpi, std::wstring log_folder, Callbacks callbacks);
@@ -41,8 +41,6 @@ private:
         NavHardware,
         NavLogs,
         Reinstall,
-        ConfirmReinstall,
-        CancelReinstall,
         CpuMinus,
         CpuPlus,
         MemMinus,
@@ -91,7 +89,6 @@ private:
     bool saved_hint_ = false;
     bool save_failed_ = false;
     bool copied_hint_ = false;
-    AppConfig install_config_;
     Page page_ = Page::General;
 
     HFONT font_title_{};

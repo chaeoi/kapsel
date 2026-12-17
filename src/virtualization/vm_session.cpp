@@ -68,6 +68,52 @@ bool file_exists(const std::wstring& path)
     return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
 }
 
+DWORD create_disk_image(const std::wstring& path, unsigned disk_gib)
+{
+    constexpr size_t cluster = 65536;
+    constexpr uint32_t cluster_bits = 16;
+    constexpr uint32_t refcount_order = 4; // 16-bit refcounts
+    constexpr uint64_t l2_coverage = uint64_t(cluster) * (cluster / 8);
+    const uint64_t size = static_cast<uint64_t>(disk_gib) << 30;
+    const uint64_t l1_size = (size + l2_coverage - 1) / l2_coverage;
+    if (!l1_size || l1_size * 8 > cluster) return ERROR_INVALID_DATA;
+
+    // Minimal empty QCOW2 v3 image: header, refcount table, refcount block, L1 table.
+    std::vector<unsigned char> image(cluster * 4, 0);
+    const auto put16 = [&](size_t offset, uint16_t value) {
+        image[offset] = static_cast<unsigned char>(value >> 8);
+        image[offset + 1] = static_cast<unsigned char>(value);
+    };
+    const auto put32 = [&](size_t offset, uint32_t value) {
+        for (int i = 0; i < 4; ++i) image[offset + i] = static_cast<unsigned char>(value >> (24 - i * 8));
+    };
+    const auto put64 = [&](size_t offset, uint64_t value) {
+        for (int i = 0; i < 8; ++i) image[offset + i] = static_cast<unsigned char>(value >> (56 - i * 8));
+    };
+    put32(0, 0x514649fb); // "QFI\xfb"
+    put32(4, 3);          // version
+    put32(20, cluster_bits);
+    put64(24, size);
+    put32(36, static_cast<uint32_t>(l1_size));
+    put64(40, cluster * 3); // L1 table
+    put64(48, cluster * 1); // refcount table
+    put32(56, 1);           // refcount table clusters
+    put32(96, refcount_order);
+    put32(100, 112);        // header length
+    put64(cluster * 1, cluster * 2); // first refcount block
+    for (int i = 0; i < 4; ++i) put16(cluster * 2 + i * 2, 1); // all metadata clusters referenced once
+
+    Handle file(CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                            FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (!file.valid()) return GetLastError();
+    DWORD written = 0;
+    if (!WriteFile(file, image.data(), static_cast<DWORD>(image.size()), &written, nullptr) ||
+        written != static_cast<DWORD>(image.size()))
+        return GetLastError() ? GetLastError() : ERROR_WRITE_FAULT;
+    if (!FlushFileBuffers(file)) return GetLastError();
+    return ERROR_SUCCESS;
+}
+
 bool qcow2_header(const std::wstring& path)
 {
     Handle file(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -143,9 +189,9 @@ DWORD run_installer(const std::wstring& directory, const std::wstring& name,
     if (status) {
         error = status == ERROR_CRC ? L"Debian 安装文件校验失败，请重试。" :
             L"未能下载或准备安装程序。请检查 deb.debian.org 的连接和本地存储空间。";
-    } else if (!CopyFileW((directory + L"\\runtime\\empty.qcow2").c_str(), temp.c_str(), TRUE)) {
-        status = GetLastError();
-        error = L"无法创建临时系统盘，请检查程序文件和 data 目录权限。";
+    } else if (const DWORD disk_error = create_disk_image(temp, config.disk_gib)) {
+        status = disk_error;
+        error = L"无法创建临时系统盘，请检查 data 目录权限和可用磁盘空间。";
     } else if (WaitForSingleObject(cancel, 0) != WAIT_OBJECT_0) {
         // An interrupted install must not leave a bootable-looking system disk.
         std::vector<std::wstring> args = {
@@ -449,6 +495,7 @@ DWORD VmSession::worker()
     diagnostics.write(LogLevel::Info, reinstall_ ? "Reinstalling Debian 13" : "Starting Debian 13");
     diagnostics.write(LogLevel::Debug, "vCPUs=" + std::to_string(config_.cpus) +
                       ", memory_mib=" + std::to_string(config_.memory_mib) +
+                      ", disk_gib=" + std::to_string(config_.disk_gib) +
                       (config_.whpx ? ", acceleration=WHPX with TCG fallback" : ", acceleration=TCG"));
 
     const auto execute = [&]() -> DWORD {
@@ -472,7 +519,8 @@ DWORD VmSession::worker()
             }
             const AppConfig defaults{};
             if ((config_.cpus != defaults.cpus || config_.memory_mib != defaults.memory_mib ||
-                 config_.whpx != defaults.whpx) && !write_config(directory_, config_)) {
+                 config_.disk_gib != defaults.disk_gib || config_.whpx != defaults.whpx) &&
+                !write_config(directory_, config_)) {
                 error = L"系统盘已清空，但无法保存新的硬件设置。请检查 data 目录权限。";
                 return ERROR_WRITE_FAULT;
             }

@@ -103,10 +103,13 @@ function Open-Settings {
     } 'Settings did not open.'
 }
 
-function Open-ReinstallSettings {
+function Open-ReinstallSetup {
     $settings = Open-Settings
     [KapselWindow]::Click($settings, -82, 344)
-    return $settings
+    Wait-For {
+        $window = [KapselWindow]::FindWindow($app.Id, 'Kapsel.SetupWindow')
+        if ([KapselWindow]::IsWindowVisible($window)) { $window }
+    } 'Reinstall setup did not open.'
 }
 
 function Close-KapselWindow {
@@ -120,11 +123,10 @@ function Close-KapselWindow {
     }
 }
 
-foreach ($file in @('runtime/empty.qcow2', 'runtime/setup.cpio', 'runtime/firmware/linuxboot_dma.bin')) {
+foreach ($file in @('runtime/setup.cpio', 'runtime/firmware/linuxboot_dma.bin')) {
     if (-not (Test-Path (Join-Path $Root $file))) { throw "Missing $file" }
 }
-if ((Test-Path (Join-Path $Root 'images/debian.qcow2')) -or
-    (Get-Item (Join-Path $Root 'runtime/empty.qcow2')).Length -gt 1MB) {
+if (Test-Path (Join-Path $Root 'images/debian.qcow2')) {
     throw 'The program should not bundle an installed operating system.'
 }
 
@@ -151,6 +153,12 @@ try {
         $window = [KapselWindow]::FindWindow($app.Id, 'Kapsel.Window.')
         if ($window -ne [IntPtr]::Zero -and [KapselWindow]::IsWindowVisible($window)) { $window }
     } 'Kapsel did not open.'
+
+    $setupWindow = Wait-For {
+        $window = [KapselWindow]::FindWindow($app.Id, 'Kapsel.SetupWindow')
+        if ([KapselWindow]::IsWindowVisible($window)) { $window }
+    } 'Initial setup did not open.'
+    [KapselWindow]::Click($setupWindow, 484, 517)
 
     $vm = Wait-Installer
     if (Test-Path $disk) { throw 'Unfinished installation was committed.' }
@@ -180,14 +188,13 @@ try {
     } 'Kapsel did not reopen.'
     $null = Wait-For { (Get-Content -Raw $log).Contains('Session failed (code=11)') } 'Invalid disk was accepted.'
     if ($app.MainWindowTitle -ne 'Kapsel') { throw 'Unexpected window title.' }
-    $settings = Open-ReinstallSettings
-    [KapselWindow]::Click($settings, -40, 130)
-    [KapselWindow]::Click($settings, -204, 390)
+    $setupWindow = Open-ReinstallSetup
+    [KapselWindow]::Click($setupWindow, 362, 517)
     if ((Get-Content -Raw $config) -notmatch 'cpus=3' -or (Get-Content $disk) -ne 'preserve-me') {
         throw 'Cancelling reinstallation changed the disk or settings.'
     }
-    [KapselWindow]::Click($settings, -82, 344)
-    [KapselWindow]::Click($settings, -82, 390)
+    $setupWindow = Open-ReinstallSetup
+    [KapselWindow]::Click($setupWindow, 484, 517)
     $null = Wait-For {
         (Get-Content -Raw $log) -match '(?s)Reinstalling Debian.*Reset: no previous system disk.*Starting official Debian network installer'
     } 'Reinstall did not reset the VM before initialization.'
