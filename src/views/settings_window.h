@@ -71,11 +71,9 @@ private:
     void load_log_file();
     void copy_logs();
     void activate(Ctrl id);
-    void draw_button(HDC dc, Ctrl id, int right, int top, const wchar_t* text, bool danger);
     Ctrl hit_test(POINT pt) const;
     void paint();
-    void paint_hardware(HDC dc, const RECT& pane);
-    void paint_general(HDC dc, const RECT& pane);
+    void paint_options(HDC dc, const RECT& pane);
     void paint_logs(HDC dc, const RECT& pane);
 
     HWND owner_{};

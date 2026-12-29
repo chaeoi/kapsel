@@ -69,12 +69,12 @@ void SettingsWindow::rebuild_fonts()
     if (font_mono_) DeleteObject(font_mono_);
 
     font_title_ = theme::make_ui_font(dpi_, 10, FW_SEMIBOLD);
-    font_nav_   = theme::make_ui_font(dpi_, 9, FW_NORMAL);
-    font_h2_    = theme::make_ui_font(dpi_, 13, FW_SEMIBOLD);
-    font_label_ = theme::make_ui_font(dpi_, 9, FW_NORMAL);
-    font_desc_  = theme::make_ui_font(dpi_, 8, FW_NORMAL);
-    font_val_   = theme::make_mono_font(dpi_, 9, FW_SEMIBOLD);
-    font_mono_  = theme::make_mono_font(dpi_, 8, FW_NORMAL);
+    font_nav_   = theme::make_ui_font(dpi_, 10, FW_NORMAL);
+    font_h2_    = theme::make_ui_font(dpi_, 15, FW_SEMIBOLD);
+    font_label_ = theme::make_ui_font(dpi_, 10, FW_NORMAL);
+    font_desc_  = theme::make_ui_font(dpi_, 9, FW_NORMAL);
+    font_val_   = theme::make_mono_font(dpi_, 10, FW_NORMAL);
+    font_mono_  = theme::make_mono_font(dpi_, 9, FW_NORMAL);
     log_line_h_ = theme::scale(dpi_, 18);
 }
 
@@ -102,13 +102,15 @@ void SettingsWindow::center_over_owner()
     if (!window_ || !owner_) return;
     RECT own{}, dlg{};
     GetWindowRect(owner_, &own);
+    HMONITOR mon = MonitorFromWindow(owner_, MONITOR_DEFAULTTONEAREST);
+    const auto dpi = theme::dialog_dpi(mon, theme::window_dpi(owner_), 704, 476);
+    if (dpi_ != dpi) set_dpi(dpi);
     GetWindowRect(window_, &dlg);
     const int dw = dlg.right - dlg.left;
     const int dh = dlg.bottom - dlg.top;
     int x = own.left + ((own.right - own.left) - dw) / 2;
     int y = own.top + ((own.bottom - own.top) - dh) / 2;
 
-    HMONITOR mon = MonitorFromWindow(owner_, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
     if (mon && GetMonitorInfoW(mon, &mi)) {
@@ -177,18 +179,43 @@ void SettingsWindow::load_log_file()
         return;
     }
     log_raw_ = utf16(bytes);
+    // Hide serial console formatting in the viewer. Copy retains the original log.
+    std::wstring visible;
+    visible.reserve(log_raw_.size());
+    for (size_t i = 0; i < log_raw_.size(); ++i) {
+        if (log_raw_[i] == L'\x1b' && i + 1 < log_raw_.size() && log_raw_[i + 1] == L'[') {
+            i += 2;
+            while (i < log_raw_.size() && log_raw_[i] >= L' ' && log_raw_[i] <= L'?') ++i;
+        } else if (log_raw_[i] == L'\r') {
+            if (i + 1 < log_raw_.size() && log_raw_[i + 1] != L'\n') visible += L'\n';
+        } else if (log_raw_[i] >= L' ' || log_raw_[i] == L'\n' || log_raw_[i] == L'\t') {
+            visible += log_raw_[i];
+        }
+    }
     size_t start = 0;
-    while (start <= log_raw_.size()) {
-        size_t end = log_raw_.find(L'\n', start);
-        if (end == std::wstring::npos) end = log_raw_.size();
-        std::wstring line = log_raw_.substr(start, end - start);
-        if (!line.empty() && line.back() == L'\r') line.pop_back();
-        log_lines_.push_back(std::move(line));
-        if (end == log_raw_.size()) break;
+    HDC dc = GetDC(window_);
+    const auto previous = SelectObject(dc, font_mono_);
+    const int width = theme::scale(dpi_, 480);
+    while (start < visible.size()) {
+        size_t end = visible.find(L'\n', start);
+        if (end == std::wstring::npos) end = visible.size();
+        if (start == end) log_lines_.emplace_back();
+        while (start < end) {
+            int fit = 0;
+            SIZE size{};
+            const int chunk = static_cast<int>(std::min<size_t>(end - start, 160));
+            if (!GetTextExtentExPointW(dc, visible.data() + start, chunk, width, &fit, nullptr, &size) || fit <= 0)
+                fit = chunk;
+            if (fit > 1 && IS_HIGH_SURROGATE(visible[start + fit - 1])) --fit;
+            log_lines_.emplace_back(visible, start, fit);
+            start += fit;
+        }
         start = end + 1;
     }
-    const int vis = std::max(1, theme::scale(dpi_, 320) / log_line_h_);
-    log_scroll_ = std::max(0, static_cast<int>(log_lines_.size()) - vis);
+    SelectObject(dc, previous);
+    ReleaseDC(window_, dc);
+    // The actual visible row count is known when the log pane is painted.
+    log_scroll_ = static_cast<int>(log_lines_.size());
 }
 
 void SettingsWindow::copy_logs()
@@ -258,191 +285,87 @@ void SettingsWindow::activate(Ctrl id)
     }
 
     if (!changed) return;
-    config_ = next;
-    saved_hint_ = callbacks_.on_change && callbacks_.on_change(config_);
+    saved_hint_ = callbacks_.on_change && callbacks_.on_change(next);
+    if (saved_hint_) config_ = next;
     save_failed_ = !saved_hint_;
     InvalidateRect(window_, nullptr, FALSE);
 }
 
-void SettingsWindow::paint_hardware(HDC dc, const RECT& pane)
+void SettingsWindow::paint_options(HDC dc, const RECT& pane)
 {
     const auto s = [&](int v) { return theme::scale(dpi_, v); };
-    const int x0 = pane.left + s(26);
-    const int x1 = pane.right - s(26);
-    int y = pane.top + s(22);
+    const int left = pane.left + s(28);
+    const int right = pane.right - s(28);
+    const bool hardware = page_ == Page::Hardware;
+    theme::draw_text(dc, hardware ? L"虚拟硬件" : L"常规", {left, pane.top + s(20), right, pane.top + s(52)},
+                     font_h2_, theme::text_primary);
+    if (hardware && vm_running_) {
+        theme::draw_text(dc, L"下次启动生效", {left, pane.top + s(20), right, pane.top + s(52)},
+                         font_desc_, theme::status_warn, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    }
 
-    auto draw_icon_btn = [&](Ctrl id, const RECT& r, theme::Icon icon) {
+    int cy = pane.top + s(92);
+    const auto label = [&](theme::Icon icon, const wchar_t* title, const std::wstring& detail, int reserve) {
+        theme::draw_setting_label(dc, dpi_, {left, cy - s(36), right - s(reserve), cy + s(36)}, icon,
+                                  title, font_label_, detail.c_str(), font_desc_);
+    };
+    const auto next_row = [&] {
+        theme::draw_hline(dc, left, right, cy + s(36), theme::border_subtle);
+        cy += s(72);
+    };
+    const auto state = [&](Ctrl id, bool enabled) {
+        using State = theme::ButtonState;
+        return !enabled ? State::Disabled : pressed_ == id ? State::Pressed :
+               hover_ == id ? State::Hover : State::Normal;
+    };
+    const auto stepper = [&](Ctrl minus, Ctrl plus, unsigned value, unsigned low, unsigned high, const wchar_t* unit) {
+        const auto text = std::to_wstring(value) + unit;
+        const auto buttons = theme::draw_stepper(dc, dpi_, right, cy, text.c_str(), font_val_,
+                                                 state(minus, value > low), state(plus, value < high));
+        boxes_.push_back({minus, buttons.minus});
+        boxes_.push_back({plus, buttons.plus});
+    };
+    const auto toggle = [&](Ctrl id, bool checked) {
+        const RECT r{right - s(42), cy - s(12), right, cy + s(12)};
         boxes_.push_back({id, r});
-        const bool hov = hover_ == id;
-        const bool prs = pressed_ == id;
-        theme::draw_round_rect(dc, r,
-                               prs ? theme::active_bg : hov ? theme::hover_bg : theme::surface_bg,
-                               (hov || prs) ? theme::border_strong : theme::border_subtle, s(6));
-        theme::draw_icon(dc, icon, r, theme::text_primary, dpi_);
+        theme::draw_toggle(dc, r, checked, hover_ == id, dpi_);
+    };
+    const auto action = [&](Ctrl id, const wchar_t* text, bool danger) {
+        const RECT r{right - s(112), cy - s(17), right, cy + s(17)};
+        boxes_.push_back({id, r});
+        const bool hover = hover_ == id;
+        const bool pressed = pressed_ == id;
+        const auto bg = danger ? (pressed ? theme::danger_border : hover ? theme::danger_hover : theme::danger_bg)
+                               : (pressed ? theme::active_bg : hover ? theme::hover_bg : theme::surface_bg);
+        theme::draw_round_rect(dc, r, bg, danger ? theme::danger_border : theme::border_strong, s(8));
+        theme::draw_text(dc, text, r, font_label_, danger ? theme::danger_text : theme::text_primary,
+                         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
     };
 
-    theme::draw_text(dc, L"虚拟硬件", {x0, y, x0 + s(160), y + s(24)}, font_h2_, theme::text_primary);
-    if (vm_running_) {
-        RECT pill{x1 - s(112), y + s(1), x1, y + s(23)};
-        theme::draw_round_rect(dc, pill, theme::banner_warn_bg, theme::banner_warn_border, s(11));
-        theme::draw_text(dc, L"下次启动生效", pill, font_desc_, theme::status_warn,
-                         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    if (hardware) {
+        label(theme::Icon::Cpu, L"处理器核心数", L"本机有 " + std::to_wstring(host_.logical_cpus) + L" 个逻辑核心", 178);
+        stepper(CpuMinus, CpuPlus, config_.cpus, 1, 64, L"");
+        next_row();
+        label(theme::Icon::Memory, L"内存", L"本机共有 " + std::to_wstring(host_.memory_mib) + L" MiB 内存", 178);
+        stepper(MemMinus, MemPlus, config_.memory_mib, 256, 262144, L" MiB");
+        next_row();
+        label(theme::Icon::Acceleration, L"WHPX 硬件加速", L"不可用时自动切换到 TCG 软件模拟", 58);
+        toggle(WhpxToggle, config_.whpx);
+        next_row();
+        label(theme::Icon::Disk, L"系统盘容量", L"容量在安装时确定，可在重装时重新选择。", 0);
+    } else {
+        label(theme::Icon::Type, L"终端字号", L"Ctrl + 滚轮缩放，Ctrl + 0 恢复默认", 178);
+        stepper(FontMinus, FontPlus, config_.font_size, 8, 24, L" pt");
+        next_row();
+        label(theme::Icon::Debug, L"调试日志", L"下次启动时记录硬件配置和加速模式", 58);
+        toggle(DebugToggle, config_.debug);
+        next_row();
+        label(theme::Icon::Folder, L"数据目录", L"存放系统盘、设置和运行日志", 128);
+        action(OpenDataDir, L"打开目录", false);
+        next_row();
+        label(theme::Icon::Trash, L"重装 Debian", L"确认重装后会删除原系统盘和设置", 128);
+        action(Reinstall, L"重装…", true);
     }
-    y += s(40);
-
-    // Row 1: vCPU
-    {
-        const int rh = s(56);
-        theme::draw_text(dc, L"虚拟 CPU 核心数", {x0, y + s(6), x1 - s(140), y + s(26)}, font_label_, theme::text_primary);
-        const std::wstring sub = L"宿主机共有 " + std::to_wstring(host_.logical_cpus) + L" 个逻辑核心";
-        theme::draw_text(dc, sub.c_str(), {x0, y + s(28), x1 - s(140), y + s(46)}, font_desc_, theme::text_muted);
-
-        const int bw = s(28);
-        const int cy = y + (rh - bw) / 2;
-        RECT plus{x1 - bw, cy, x1, cy + bw};
-        RECT val{plus.left - s(48), cy, plus.left, cy + bw};
-        RECT minus{val.left - bw, cy, val.left, cy + bw};
-        draw_icon_btn(CpuMinus, minus, theme::Icon::Minus);
-        theme::draw_text(dc, std::to_wstring(config_.cpus).c_str(), val, font_val_, theme::text_primary,
-                         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-        draw_icon_btn(CpuPlus, plus, theme::Icon::Plus);
-        y += rh;
-    }
-    theme::draw_hline(dc, x0, x1, y, theme::border_subtle);
-    y += s(10);
-
-    // Row 2: Memory
-    {
-        theme::draw_text(dc, L"内存大小", {x0, y + s(6), x0 + s(180), y + s(26)}, font_label_, theme::text_primary);
-        const std::wstring sub = L"宿主机物理内存 " + std::to_wstring(host_.memory_mib) + L" MiB";
-        theme::draw_text(dc, sub.c_str(), {x0, y + s(28), x0 + s(220), y + s(46)}, font_desc_, theme::text_muted);
-
-        const int bw = s(28);
-        const int cy = y + s(8);
-        RECT plus{x1 - bw, cy, x1, cy + bw};
-        RECT val{plus.left - s(84), cy, plus.left, cy + bw};
-        RECT minus{val.left - bw, cy, val.left, cy + bw};
-        draw_icon_btn(MemMinus, minus, theme::Icon::Minus);
-        const std::wstring mtxt = std::to_wstring(config_.memory_mib) + L" MiB";
-        theme::draw_text(dc, mtxt.c_str(), val, font_val_, theme::text_primary,
-                         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-        draw_icon_btn(MemPlus, plus, theme::Icon::Plus);
-
-        y += s(56);
-    }
-    theme::draw_hline(dc, x0, x1, y, theme::border_subtle);
-    y += s(10);
-
-    const int rh = s(56);
-    theme::draw_text(dc, L"优先使用 WHPX 硬件加速", {x0, y + s(6), x1 - s(64), y + s(26)},
-                     font_label_, theme::text_primary);
-    theme::draw_text(dc, L"Windows Hypervisor Platform 不可用时自动回退至 TCG",
-                     {x0, y + s(28), x1 - s(64), y + s(46)}, font_desc_, theme::text_muted);
-    const int tw = s(42);
-    const int th = s(23);
-    RECT tog{x1 - tw, y + (rh - th) / 2, x1, y + (rh + th) / 2};
-    boxes_.push_back({WhpxToggle, tog});
-    theme::draw_toggle(dc, tog, config_.whpx, hover_ == WhpxToggle, dpi_);
-}
-
-void SettingsWindow::paint_general(HDC dc, const RECT& pane)
-{
-    const auto s = [&](int v) { return theme::scale(dpi_, v); };
-    const int x0 = pane.left + s(26);
-    const int x1 = pane.right - s(26);
-    int y = pane.top + s(22);
-
-    auto draw_icon_btn = [&](Ctrl id, const RECT& r, theme::Icon icon) {
-        boxes_.push_back({id, r});
-        const bool hov = hover_ == id;
-        const bool prs = pressed_ == id;
-        theme::draw_round_rect(dc, r,
-                               prs ? theme::active_bg : hov ? theme::hover_bg : theme::surface_bg,
-                               (hov || prs) ? theme::border_strong : theme::border_subtle, s(6));
-        theme::draw_icon(dc, icon, r, theme::text_primary, dpi_);
-    };
-
-    theme::draw_text(dc, L"常规", {x0, y, x1, y + s(24)}, font_h2_, theme::text_primary);
-    y += s(40);
-
-    // Row 1: Font size
-    {
-        const int rh = s(56);
-        theme::draw_text(dc, L"终端字体大小", {x0, y + s(6), x1 - s(150), y + s(26)}, font_label_, theme::text_primary);
-        theme::draw_text(dc, L"Ctrl+= 放大，Ctrl+- 缩小，Ctrl+0 恢复默认字号",
-                         {x0, y + s(28), x1 - s(150), y + s(46)}, font_desc_, theme::text_muted);
-        const int bw = s(28);
-        const int cy = y + (rh - bw) / 2;
-        RECT plus{x1 - bw, cy, x1, cy + bw};
-        RECT val{plus.left - s(56), cy, plus.left, cy + bw};
-        RECT minus{val.left - bw, cy, val.left, cy + bw};
-        draw_icon_btn(FontMinus, minus, theme::Icon::Minus);
-        const std::wstring ftxt = std::to_wstring(config_.font_size) + L" pt";
-        theme::draw_text(dc, ftxt.c_str(), val, font_val_, theme::text_primary,
-                         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-        draw_icon_btn(FontPlus, plus, theme::Icon::Plus);
-        y += rh;
-    }
-    theme::draw_hline(dc, x0, x1, y, theme::border_subtle);
-    y += s(10);
-
-    // Row 2: Debug log toggle
-    {
-        const int rh = s(56);
-        theme::draw_text(dc, L"调试日志", {x0, y + s(6), x1 - s(64), y + s(26)},
-                         font_label_, theme::text_primary);
-        theme::draw_text(dc, L"下次启动时记录虚拟硬件和加速模式",
-                         {x0, y + s(28), x1 - s(64), y + s(46)}, font_desc_, theme::text_muted);
-        const int tw = s(42);
-        const int th = s(23);
-        RECT tog{x1 - tw, y + (rh - th) / 2, x1, y + (rh + th) / 2};
-        boxes_.push_back({DebugToggle, tog});
-        theme::draw_toggle(dc, tog, config_.debug, hover_ == DebugToggle, dpi_);
-        y += rh;
-    }
-    theme::draw_hline(dc, x0, x1, y, theme::border_subtle);
-    y += s(16);
-
-    // Row 3: Data folder
-    {
-        const int rh = s(48);
-        theme::draw_text(dc, L"数据目录", {x0, y + s(4), x1 - s(140), y + s(22)}, font_label_, theme::text_primary);
-        theme::draw_text(dc, L"存放系统盘、设置和运行日志",
-                         {x0, y + s(24), x1 - s(140), y + s(42)}, font_desc_, theme::text_muted);
-        RECT btn{x1 - s(112), y + (rh - s(32)) / 2, x1, y + (rh + s(32)) / 2};
-        boxes_.push_back({OpenDataDir, btn});
-        const bool hov = hover_ == OpenDataDir;
-        const bool prs = pressed_ == OpenDataDir;
-        theme::draw_round_rect(dc, btn,
-                               prs ? theme::active_bg : hov ? theme::hover_bg : theme::surface_bg,
-                               (hov || prs) ? theme::border_strong : theme::border_subtle, s(7));
-        theme::draw_icon(dc, theme::Icon::Folder, {btn.left + s(10), btn.top, btn.left + s(28), btn.bottom},
-                         hov ? theme::text_primary : theme::text_secondary, dpi_);
-        theme::draw_text(dc, L"打开目录", {btn.left + s(32), btn.top, btn.right - s(8), btn.bottom},
-                         font_desc_, theme::text_primary);
-        y += rh + s(16);
-    }
-    theme::draw_hline(dc, x0, x1, y, theme::border_subtle);
-    y += s(18);
-
-    theme::draw_text(dc, L"重装 Debian", {x0, y, x1 - s(128), y + s(22)}, font_label_, theme::text_primary);
-    theme::draw_text(dc, L"打开安装配置，重新选择 CPU、内存、硬盘和加速选项",
-                     {x0, y + s(24), x1 - s(128), y + s(44)}, font_desc_, theme::text_muted);
-    draw_button(dc, Reinstall, x1, y + s(6), L"重装…", true);
-}
-
-void SettingsWindow::draw_button(HDC dc, Ctrl id, int right, int top, const wchar_t* text, bool danger)
-{
-    const auto s = [&](int v) { return theme::scale(dpi_, v); };
-    const RECT r{right - s(112), top, right, top + s(32)};
-    boxes_.push_back({id, r});
-    const bool hov = hover_ == id;
-    const bool prs = pressed_ == id;
-    const COLORREF bg = danger ? (prs ? theme::danger_border : hov ? theme::danger_hover : theme::danger_bg)
-                               : (prs ? theme::active_bg : hov ? theme::hover_bg : theme::surface_bg);
-    theme::draw_round_rect(dc, r, bg, danger ? theme::danger_border : theme::border_strong, s(7));
-    theme::draw_text(dc, text, r, font_label_, danger ? theme::danger_text : theme::text_primary,
-                     DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
 }
 
 void SettingsWindow::paint_logs(HDC dc, const RECT& pane)
@@ -452,7 +375,7 @@ void SettingsWindow::paint_logs(HDC dc, const RECT& pane)
     const int x1 = pane.right - s(20);
     int y = pane.top + s(18);
 
-    const int tab_h = s(28);
+    const int tab_h = s(32);
     const Ctrl fids[4] = {LogFile0, LogFile1, LogFile2, LogFile3};
     const int fws[4] = {s(82), s(74), s(94), s(78)};
     int tx = x0;
@@ -462,14 +385,14 @@ void SettingsWindow::paint_logs(HDC dc, const RECT& pane)
         const bool act = log_file_ == i;
         const bool hov = hover_ == fids[i];
         theme::draw_round_rect(dc, r,
-                               act ? theme::active_bg : hov ? theme::hover_bg : theme::surface_alt,
+                               act ? theme::accent_bg : hov ? theme::hover_bg : theme::surface_alt,
                                act ? theme::accent : theme::border_subtle, s(7));
         theme::draw_text(dc, log_files[i], r, font_desc_, act ? theme::accent : theme::text_secondary,
                          DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
         tx += fws[i] + s(6);
     }
 
-    const int ibw = s(28);
+    const int ibw = s(32);
     const struct { Ctrl id; theme::Icon icon; } acts[] = {
         {LogOpenDir, theme::Icon::Folder},
         {LogCopy,    theme::Icon::Copy},
@@ -538,7 +461,7 @@ void SettingsWindow::paint()
         const auto s = [&](int v) { return theme::scale(dpi_, v); };
 
         const int hdr_h = s(40);
-        const int side_w = s(148);
+        const int side_w = s(152);
 
         theme::fill_rect(dc, {0, 0, client.right, hdr_h}, theme::chrome_bg);
         theme::fill_rect(dc, {0, hdr_h, side_w, client.bottom}, theme::surface_alt);
@@ -546,8 +469,13 @@ void SettingsWindow::paint()
         theme::draw_hline(dc, 0, client.right, hdr_h - 1, theme::border_subtle);
         theme::draw_vline(dc, side_w, hdr_h, client.bottom, theme::border_subtle);
 
-        theme::draw_text(dc, L"设置", {s(18), 0, s(120), hdr_h}, font_title_, theme::text_primary);
-        if (copied_hint_) {
+        theme::draw_icon(dc, theme::Icon::Settings, {s(16), 0, s(38), hdr_h}, theme::accent, dpi_, 20);
+        theme::draw_text(dc, L"设置", {s(46), 0, s(120), hdr_h}, font_title_, theme::text_primary);
+        if (page_ == Page::Logs && (hover_ == LogOpenDir || hover_ == LogRefresh || hover_ == LogCopy) && !copied_hint_) {
+            const auto hint = hover_ == LogOpenDir ? L"打开日志目录" : hover_ == LogRefresh ? L"刷新日志  F5" : L"复制日志  Ctrl + C";
+            theme::draw_text(dc, hint, {s(120), 0, client.right - s(56), hdr_h}, font_desc_, theme::text_secondary,
+                             DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        } else if (copied_hint_) {
             theme::draw_text(dc, L"已复制到剪贴板", {s(120), 0, client.right - s(56), hdr_h},
                              font_desc_, theme::status_ok,
                              DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
@@ -569,25 +497,25 @@ void SettingsWindow::paint()
                          (hover_ == BtnClose || pressed_ == BtnClose) ? RGB(255, 255, 255) : theme::text_secondary, dpi_);
 
         const struct { Ctrl id; Page p; theme::Icon icon; const wchar_t* label; } navs[] = {
-            {NavGeneral,  Page::General,  theme::Icon::Terminal, L"常规"},
+            {NavGeneral,  Page::General,  theme::Icon::General,  L"常规"},
             {NavHardware, Page::Hardware, theme::Icon::Cpu,      L"虚拟硬件"},
             {NavLogs,     Page::Logs,     theme::Icon::Logs,     L"运行日志"},
         };
-        int ny = hdr_h + s(14);
+        int ny = hdr_h + s(18);
         for (const auto& n : navs) {
-            RECT r{s(10), ny, side_w - s(10), ny + s(34)};
+            RECT r{s(10), ny, side_w - s(10), ny + s(38)};
             boxes_.push_back({n.id, r});
             const bool act = page_ == n.p;
             const bool hov = hover_ == n.id;
             if (act || hov) {
-                theme::draw_round_rect(dc, r, act ? theme::active_bg : theme::hover_bg,
-                                       act ? theme::active_bg : theme::hover_bg, s(7));
+                theme::draw_round_rect(dc, r, act ? theme::accent_bg : theme::hover_bg,
+                                       act ? theme::accent_bg : theme::hover_bg, s(7));
             }
             theme::draw_icon(dc, n.icon, {r.left + s(10), r.top, r.left + s(30), r.bottom},
                              act ? theme::accent : (hov ? theme::text_primary : theme::text_secondary), dpi_);
-            theme::draw_text(dc, n.label, {r.left + s(36), r.top, r.right - s(8), r.bottom}, font_nav_,
-                             act ? theme::text_primary : (hov ? theme::text_primary : theme::text_secondary));
-            ny += s(40);
+            theme::draw_text(dc, n.label, {r.left + s(40), r.top, r.right - s(8), r.bottom}, font_nav_,
+                             act ? theme::accent : (hov ? theme::text_primary : theme::text_secondary));
+            ny += s(44);
         }
 
         const std::wstring ver = L"Kapsel " + utf16(KAPSEL_VERSION);
@@ -595,9 +523,8 @@ void SettingsWindow::paint()
                          font_desc_, theme::text_muted);
 
         RECT pane{side_w + 1, hdr_h, client.right, client.bottom};
-        if (page_ == Page::General) paint_general(dc, pane);
-        else if (page_ == Page::Hardware) paint_hardware(dc, pane);
-        else paint_logs(dc, pane);
+        if (page_ == Page::Logs) paint_logs(dc, pane);
+        else paint_options(dc, pane);
 
         theme::draw_hline(dc, 0, client.right, 0, theme::border_strong);
         theme::draw_hline(dc, 0, client.right, client.bottom - 1, theme::border_strong);
@@ -634,10 +561,10 @@ LRESULT SettingsWindow::handle(UINT message, WPARAM wp, LPARAM lp)
         return HTCLIENT;
     }
     case WM_DPICHANGED: {
-        set_dpi(HIWORD(wp));
         const auto& r = *reinterpret_cast<const RECT*>(lp);
-        SetWindowPos(window_, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top,
-                     SWP_NOZORDER | SWP_NOACTIVATE);
+        const auto monitor = MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST);
+        set_dpi(theme::dialog_dpi(monitor, HIWORD(wp), 704, 476));
+        SetWindowPos(window_, nullptr, r.left, r.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         return 0;
     }
     case WM_MOUSEWHEEL:
@@ -696,6 +623,7 @@ LRESULT SettingsWindow::handle(UINT message, WPARAM wp, LPARAM lp)
             return 0;
         }
         if (page_ == Page::Logs) {
+            if (wp == 'C' && (GetKeyState(VK_CONTROL) & 0x8000)) { copy_logs(); return 0; }
             if (wp == VK_F5) { load_log_file(); InvalidateRect(window_, nullptr, FALSE); return 0; }
             if (wp == VK_PRIOR) { log_scroll_ = std::max(0, log_scroll_ - 12); InvalidateRect(window_, nullptr, FALSE); return 0; }
             if (wp == VK_NEXT) { log_scroll_ += 12; InvalidateRect(window_, nullptr, FALSE); return 0; }

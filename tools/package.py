@@ -32,7 +32,7 @@ def create_installer(stage):
                            input="".join(f"{name}\n" for name in inputs).encode(), stdout=out, check=True)
 
 
-def package(version, runtime, output):
+def package(version, runtime, output, checks=False):
     for path in (runtime / "qemu-system-x86_64.exe",
                  runtime / "firmware" / "bios-256k.bin", runtime / "firmware" / "linuxboot_dma.bin"):
         if not path.is_file():
@@ -55,6 +55,9 @@ def package(version, runtime, output):
         shutil.copy2(ROOT / "README.md", stage)
 
         output.mkdir(parents=True, exist_ok=True)
+        if checks:
+            subprocess.run(["cmake", "--build", build, "--target", "KapselChecks"], check=True)
+            shutil.copy2(build / "KapselChecks.exe", output)
         name = f"Kapsel-{version}-windows-x64"
         archive = Path(shutil.make_archive(str(work / name), "zip", work, stage.name))
         destination = output / archive.name
@@ -71,9 +74,10 @@ if __name__ == "__main__":
     parser.add_argument("--qemu-runtime", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--version", default=DEVELOPMENT_VERSION)
+    parser.add_argument("--checks", action="store_true", help="Build a separate Windows regression executable.")
     args = parser.parse_args()
     version = parse_version(args.version)
     if args.version != DEVELOPMENT_VERSION and (not version or version[2] > 65535):
         parser.error("--version must be YYYY.M.N with N from 1 to 65535, or 0.0.0-dev")
     output = args.output_dir or Path(tempfile.mkdtemp(prefix="kapsel-build-"))
-    print(package(args.version, args.qemu_runtime.resolve(), output.resolve()))
+    print(package(args.version, args.qemu_runtime.resolve(), output.resolve(), args.checks))

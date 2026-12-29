@@ -2,7 +2,6 @@
 
 #include <windowsx.h>
 #include <algorithm>
-#include <cwchar>
 
 ErrorView::ErrorView(HWND parent, unsigned dpi, std::function<void(Action)> on_action)
     : on_action_(std::move(on_action)), dpi_(dpi ? dpi : 96)
@@ -39,8 +38,8 @@ void ErrorView::rebuild_fonts()
     if (font_btn_) DeleteObject(font_btn_);
     if (font_link_) DeleteObject(font_link_);
 
-    font_title_ = theme::make_ui_font(dpi_, 20, FW_SEMIBOLD);
-    font_sub_   = theme::make_ui_font(dpi_, 9, FW_NORMAL);
+    font_title_ = theme::make_ui_font(dpi_, 17, FW_SEMIBOLD);
+    font_sub_   = theme::make_ui_font(dpi_, 10, FW_NORMAL);
     font_btn_   = theme::make_ui_font(dpi_, 10, FW_SEMIBOLD);
     font_link_  = theme::make_ui_font(dpi_, 9, FW_NORMAL);
 }
@@ -52,8 +51,9 @@ void ErrorView::set_dpi(unsigned dpi)
     InvalidateRect(window_, nullptr, FALSE);
 }
 
-void ErrorView::update(const std::wstring& error_text)
+void ErrorView::update(const std::wstring& error_text, bool installing)
 {
+    installing_ = installing;
     error_text_ = error_text;
     InvalidateRect(window_, nullptr, FALSE);
 }
@@ -83,65 +83,43 @@ void ErrorView::paint()
         const int cw = client.right - client.left;
         const int ch = client.bottom - client.top;
 
-        const int ew = std::min(s(460), cw - s(48));
-        int y = std::max(s(16), (ch - s(226)) / 2);
-        theme::draw_text(dc, L"虚拟机运行失败",
-                         {s(24), y, cw - s(24), y + s(36)}, font_title_, theme::text_primary,
-                         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-        y += s(52);
-        RECT erc{(cw - ew) / 2, y, (cw + ew) / 2, y + s(72)};
-        theme::draw_round_rect(dc, erc, theme::danger_bg, theme::danger_border, s(10));
-        theme::draw_icon(dc, theme::Icon::Alert, {erc.left + s(14), erc.top, erc.left + s(34), erc.bottom},
-                         theme::danger_text, dpi_);
-        theme::draw_text(dc, error_text_.c_str(),
-                         {erc.left + s(40), erc.top + s(10), erc.right - s(14), erc.bottom - s(10)},
-                         font_sub_, theme::danger_text, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX);
-        y = erc.bottom + s(20);
-        const int btn_h = s(40);
-        auto draw_primary_pill = [&](const RECT& r, int idx, const wchar_t* label) {
-            const COLORREF bg = pressed_ == idx ? theme::accent_press :
-                                hover_ == idx ? theme::accent_hover : theme::accent;
-            theme::draw_round_rect(dc, r, bg, bg, btn_h / 2);
-            SIZE tsz{};
-            HGDIOBJ prev = SelectObject(dc, font_btn_);
-            GetTextExtentPoint32W(dc, label, static_cast<int>(wcslen(label)), &tsz);
-            SelectObject(dc, prev);
-            const int icon_w = s(14);
-            const int gap_x = s(7);
-            const int group_w = icon_w + gap_x + static_cast<int>(tsz.cx);
-            const int gx = r.left + ((r.right - r.left) - group_w) / 2;
-            theme::draw_icon(dc, theme::Icon::Play, {gx, r.top, gx + icon_w, r.bottom}, theme::accent_ink, dpi_);
-            theme::draw_text(dc, label, {gx + icon_w + gap_x, r.top, r.right - s(8), r.bottom},
-                             font_btn_, theme::accent_ink);
-        };
+        const int cx = cw / 2;
+        const int top = std::max(s(12), (ch - s(258)) / 2);
+        const UINT centered = DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
+        const RECT badge{cx - s(26), top, cx + s(26), top + s(52)};
+        theme::draw_round_rect(dc, badge, theme::danger_bg, theme::danger_bg, s(16));
+        theme::draw_icon(dc, theme::Icon::Alert, badge, theme::status_err, dpi_, 26);
+        theme::draw_text(dc, installing_ ? L"Debian 安装未完成" : L"无法运行 Debian",
+                         {0, top + s(66), cw, top + s(100)}, font_title_, theme::text_primary, centered);
 
-        const int bw = s(156);
-        RECT button{(cw - bw) / 2, y, (cw + bw) / 2, y + btn_h};
-        items_.push_back({Action::StartVm, button});
-        draw_primary_pill(button, 0, L"重试");
-        y += btn_h + s(18);
+        const int width = std::min(s(520), cw - s(48));
+        RECT detail{cx - width / 2, top + s(110), cx + width / 2, top + s(160)};
+        theme::draw_text(dc, error_text_.c_str(), detail, font_sub_, theme::text_secondary,
+                         DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
+        const RECT retry{cx - s(66), top + s(169), cx + s(66), top + s(207)};
+        items_.push_back({Action::StartVm, retry});
+        const auto bg = pressed_ == 0 ? theme::accent_press : hover_ == 0 ? theme::accent_hover : theme::accent;
+        theme::draw_round_rect(dc, retry, bg, bg, s(9));
+        theme::draw_icon(dc, theme::Icon::Refresh, {cx - s(26), retry.top, cx - s(8), retry.bottom},
+                         theme::accent_ink, dpi_, 16);
+        theme::draw_text(dc, L"重试", {cx, retry.top, retry.right, retry.bottom}, font_btn_, theme::accent_ink);
 
-        const struct { Action action; const wchar_t* label; int w; } links[] = {
-            {Action::OpenSettings, L"设置", s(44)},
-            {Action::OpenLogs,     L"查看日志",   s(66)},
-            {Action::OpenFolder,   L"打开数据目录", s(82)},
+        const struct { Action action; theme::Icon icon; const wchar_t* label; int width; } links[] = {
+            {Action::OpenLogs,     theme::Icon::Logs,     L"查看日志",     s(96)},
+            {Action::OpenSettings, theme::Icon::Settings, L"设置",         s(72)},
+            {Action::OpenFolder,   theme::Icon::Folder,   L"打开数据目录", s(120)},
         };
-        const int sep_w = s(16);
-        int total_lw = links[0].w + links[1].w + links[2].w + sep_w * 2;
-        int lx = (cw - total_lw) / 2;
-        for (int i = 0; i < 3; ++i) {
-            RECT lr{lx, y, lx + links[i].w, y + s(24)};
+        int x = cx - (links[0].width + links[1].width + links[2].width + s(16)) / 2;
+        for (const auto& link : links) {
+            const RECT r{x, top + s(224), x + link.width, top + s(256)};
             const int idx = static_cast<int>(items_.size());
-            items_.push_back({links[i].action, lr});
-            theme::draw_text(dc, links[i].label, lr, font_link_,
-                             hover_ == idx ? theme::accent : theme::text_muted,
-                             DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-            lx += links[i].w;
-            if (i < 2) {
-                theme::draw_text(dc, L"·", {lx, y, lx + sep_w, y + s(24)}, font_link_, theme::border_strong,
-                                 DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-                lx += sep_w;
-            }
+            items_.push_back({link.action, r});
+            const bool hot = hover_ == idx || pressed_ == idx;
+            if (hot) theme::draw_round_rect(dc, r, theme::surface_bg, theme::surface_bg, s(7));
+            const auto color = hot ? theme::accent : theme::text_secondary;
+            theme::draw_icon(dc, link.icon, {x + s(10), r.top, x + s(28), r.bottom}, color, dpi_, 16);
+            theme::draw_text(dc, link.label, {x + s(34), r.top, r.right, r.bottom}, font_link_, color);
+            x = r.right + s(8);
         }
     }
     EndPaint(window_, &ps);

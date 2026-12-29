@@ -133,7 +133,8 @@ DWORD prepare_installer(const std::wstring& directory, const std::wstring& stagi
 }
 
 DWORD wait_for_installer(HANDLE process, HWND window, HANDLE cancel,
-                         const std::wstring& log, const std::wstring& marker)
+                         const std::wstring& log, const std::wstring& marker,
+                         std::wstring* failure)
 {
     const HANDLE handles[] = {cancel, process};
     const auto start = GetTickCount64();
@@ -150,9 +151,21 @@ DWORD wait_for_installer(HANDLE process, HWND window, HANDLE cancel,
                 ? ERROR_SUCCESS : ERROR_INSTALL_FAILURE;
         }
         const auto text = tail(log);
-        if (text.find("Prompt: '?' for help>") != text.npos ||
-            text.find("Root password:") != text.npos ||
-            text.find("Kernel panic") != text.npos) return ERROR_INSTALL_FAILURE;
+        // The serial port is output-only. No one can answer these prompts.
+        if (text.find("Prompt: '?' for help") != text.npos ||
+            text.find("[Press enter to continue]") != text.npos ||
+            text.find("Root password:") != text.npos) {
+            if (failure) {
+                if (text.find("Network autoconfiguration failed") != text.npos)
+                    *failure = L"未能自动获取网络配置。请检查 DHCP 和网络连接后重试。";
+                else if (text.find("Name server addresses:") != text.npos)
+                    *failure = L"未能获取 DNS 服务器地址。请检查网络设置后重试。";
+                else
+                    *failure = L"安装程序正在等待手动输入。请查看 install.log，排除问题后重试。";
+            }
+            return ERROR_INSTALL_FAILURE;
+        }
+        if (text.find("Kernel panic") != text.npos) return ERROR_INSTALL_FAILURE;
         auto next = phase;
         if (text.find("Starting up the partitioner") != text.npos) next = InstallPhase::Partitioning;
         if (text.find("Installing the base system") != text.npos) next = InstallPhase::Base;

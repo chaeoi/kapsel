@@ -37,8 +37,7 @@ add_library(vterm STATIC
 target_include_directories(vterm PUBLIC ${libvterm_SOURCE_DIR}/include)
 target_compile_definitions(vterm PRIVATE _CRT_SECURE_NO_WARNINGS)
 
-add_executable(Kapsel WIN32
-    src/app/main.cpp
+add_library(kapsel_core STATIC
     src/app/app_window.cpp
     src/app/theme.cpp
     src/app/config.cpp
@@ -49,18 +48,24 @@ add_executable(Kapsel WIN32
     src/diagnostics/session_log.cpp
     src/virtualization/debian_installer.cpp
     src/virtualization/qmp_client.cpp
-    src/virtualization/vm_session.cpp
-    packaging/windows/kapsel.rc)
-target_compile_features(Kapsel PRIVATE cxx_std_17)
-target_compile_definitions(Kapsel PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX
+    src/virtualization/vm_session.cpp)
+target_compile_features(kapsel_core PUBLIC cxx_std_17)
+target_compile_definitions(kapsel_core PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX
     _WIN32_WINNT=0x0A00)
-target_include_directories(Kapsel PRIVATE src ${CMAKE_CURRENT_BINARY_DIR}/generated)
-target_link_libraries(Kapsel PRIVATE vterm imm32 dwmapi comctl32 gdi32 gdiplus shell32 advapi32 bcrypt winhttp)
+target_include_directories(kapsel_core PUBLIC src ${CMAKE_CURRENT_BINARY_DIR}/generated)
+target_link_libraries(kapsel_core PUBLIC vterm imm32 dwmapi comctl32 gdi32 gdiplus shell32 advapi32 bcrypt winhttp)
 if(MINGW)
     target_compile_options(vterm PRIVATE -Wno-attributes)
-    target_compile_options(Kapsel PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wpedantic>)
-    target_link_options(Kapsel PRIVATE -municode -static -static-libgcc -static-libstdc++)
+    target_compile_options(kapsel_core PUBLIC $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wpedantic>)
+    target_link_options(kapsel_core PUBLIC -municode -static -static-libgcc -static-libstdc++)
 endif()
+
+add_executable(Kapsel WIN32 src/app/main.cpp packaging/windows/kapsel.rc)
+target_link_libraries(Kapsel PRIVATE kapsel_core)
+
+add_executable(KapselChecks EXCLUDE_FROM_ALL tests/windows_regression.cpp)
+target_link_libraries(KapselChecks PRIVATE kapsel_core)
 
 install(TARGETS Kapsel RUNTIME DESTINATION .)
 install(FILES "${libvterm_SOURCE_DIR}/LICENSE" DESTINATION runtime/licenses RENAME libvterm-LICENSE)
+install(FILES third_party/lucide/LICENSE DESTINATION runtime/licenses RENAME lucide-LICENSE)

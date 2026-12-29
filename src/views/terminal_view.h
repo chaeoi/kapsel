@@ -33,7 +33,8 @@ public:
 
     void reset();
     void append(const char* bytes, size_t length);
-    void set_placeholder(std::wstring text);
+    void set_placeholder(std::wstring text, int install_step = -1);
+    void show_notice(std::wstring text);
     void clear_screen();
     void copy_selection();
     void paste_clipboard();
@@ -67,6 +68,7 @@ private:
     void reflow_terminal(int new_rows, int new_cols);
     void invalidate_cell(VTermPos pos);
     void paint();
+    void paint_placeholder(HDC dc, const RECT& client);
     void paint_row(HDC dc, int view_row, int min_x, int max_x);
     void paint_scrollbar(HDC dc, const RECT& client);
     VTermScreenCell cell_at(int view_row, int col) const;
@@ -95,6 +97,7 @@ private:
     HFONT font_italic_{};
     HFONT font_bold_italic_{};
     HFONT font_ui_{};
+    HFONT font_status_{};
     int cell_w_ = 8;
     int cell_h_ = 16;
     int pad_x_ = 14;
@@ -111,6 +114,10 @@ private:
     bool reflowing_ = false;
     bool received_data_ = false;
     std::wstring placeholder_;
+    int install_step_ = -1;
+    std::wstring notice_;
+    std::string title_bytes_;
+    std::string* paste_output_ = nullptr;
 
     VTermPos cursor_{};
     bool cursor_visible_ = true;

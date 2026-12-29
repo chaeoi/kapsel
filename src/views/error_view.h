@@ -24,7 +24,7 @@ public:
 
     HWND handle() const { return window_; }
     void set_dpi(unsigned dpi);
-    void update(const std::wstring& error_text);
+    void update(const std::wstring& error_text, bool installing);
 
 private:
     struct HitItem {
@@ -47,6 +47,7 @@ private:
     HFONT font_link_{};
 
     std::wstring error_text_;
+    bool installing_ = false;
 
     std::vector<HitItem> items_;
     int hover_ = -1;

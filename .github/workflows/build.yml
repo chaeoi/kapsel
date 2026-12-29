@@ -63,7 +63,7 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          python3 tools/package.py --version "$VERSION" \
+          python3 tools/package.py --checks --version "$VERSION" \
             --qemu-runtime "$RUNNER_TEMP/runtime" \
             --output-dir "$RUNNER_TEMP/kapsel-artifacts"
           cd "$RUNNER_TEMP/kapsel-artifacts"
@@ -99,6 +99,8 @@ jobs:
           VERSION: ${{ needs.build.outputs.version }}
         run: |
           $package = "$env:RUNNER_TEMP/kapsel-artifacts/Kapsel-$env:VERSION-windows-x64.zip"
+          & "$env:RUNNER_TEMP/kapsel-artifacts/KapselChecks.exe"
+          if ($LASTEXITCODE -ne 0) { throw "Windows regression checks failed." }
           Expand-Archive $package "$env:RUNNER_TEMP/portable 包"
           ./tests/windows_smoke.ps1 "$env:RUNNER_TEMP/portable 包/Kapsel"
 

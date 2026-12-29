@@ -1,1 +1,2 @@
 #define IDI_KAPSEL 100
+#define IDR_ICONS 101

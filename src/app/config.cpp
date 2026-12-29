@@ -79,15 +79,29 @@ bool write_config(const std::wstring& directory, const AppConfig& config)
     CreateDirectoryW(data_dir.c_str(), nullptr);
     const auto path = config_file_path(directory);
 
-    const auto cpus = std::to_wstring(std::clamp(config.cpus, 1u, 64u));
-    const auto mem  = std::to_wstring(std::clamp(config.memory_mib, 256u, 262144u));
-    const auto disk = std::to_wstring(std::clamp(config.disk_gib, kMinDiskGib, kMaxDiskGib));
-    const auto font = std::to_wstring(std::clamp(config.font_size, 8u, 24u));
+    const std::string contents = "[hardware]\r\ncpus=" + std::to_string(std::clamp(config.cpus, 1u, 64u)) +
+        "\r\nmemory_mib=" + std::to_string(std::clamp(config.memory_mib, 256u, 262144u)) +
+        "\r\ndisk_gib=" + std::to_string(std::clamp(config.disk_gib, kMinDiskGib, kMaxDiskGib)) +
+        "\r\nwhpx=" + (config.whpx ? "1" : "0") + "\r\ndebug_log=" + (config.debug ? "1" : "0") +
+        "\r\n[terminal]\r\nfont_size=" + std::to_string(std::clamp(config.font_size, 8u, 24u)) + "\r\n";
 
-    return WritePrivateProfileStringW(sec_hw, L"cpus", cpus.c_str(), path.c_str()) &&
-           WritePrivateProfileStringW(sec_hw, L"memory_mib", mem.c_str(), path.c_str()) &&
-           WritePrivateProfileStringW(sec_hw, L"disk_gib", disk.c_str(), path.c_str()) &&
-           WritePrivateProfileStringW(sec_hw, L"whpx", config.whpx ? L"1" : L"0", path.c_str()) &&
-           WritePrivateProfileStringW(sec_hw, L"debug_log", config.debug ? L"1" : L"0", path.c_str()) &&
-           WritePrivateProfileStringW(sec_ui, L"font_size", font.c_str(), path.c_str());
+    // Publish the whole configuration at once, leaving the old file intact on failure.
+    const auto temp = path + L"." + std::to_wstring(GetCurrentThreadId()) + L"." +
+                      std::to_wstring(GetTickCount64()) + L".tmp";
+    HANDLE file = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    const bool ok = WriteFile(file, contents.data(), static_cast<DWORD>(contents.size()), &written, nullptr) &&
+                    written == contents.size() && FlushFileBuffers(file);
+    DWORD error = ok ? ERROR_SUCCESS : GetLastError();
+    CloseHandle(file);
+    if (ok) {
+        if (MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+            return true;
+        error = GetLastError();
+    }
+    DeleteFileW(temp.c_str());
+    SetLastError(error ? error : ERROR_WRITE_FAULT);
+    return false;
 }

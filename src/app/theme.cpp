@@ -1,14 +1,17 @@
 #include "theme.h"
+#include "../../packaging/windows/resources.h"
 
 #include <objidl.h>
 #include <gdiplus.h>
 #include <algorithm>
-#include <cmath>
+#include <map>
 
 namespace theme {
 
 namespace {
 ULONG_PTR gdiplus_token = 0;
+HANDLE icon_resource = nullptr;
+std::map<int, HFONT> icon_fonts;
 
 Gdiplus::Color gp_color(COLORREF c, BYTE alpha = 255)
 {
@@ -53,6 +56,12 @@ bool font_installed(const wchar_t* face)
 
 void init_graphics()
 {
+    const HMODULE module = GetModuleHandleW(nullptr);
+    if (HRSRC data = FindResourceW(module, MAKEINTRESOURCEW(IDR_ICONS), RT_RCDATA)) {
+        DWORD count = 0;
+        icon_resource = AddFontMemResourceEx(LockResource(LoadResource(module, data)),
+                                             SizeofResource(module, data), nullptr, &count);
+    }
     if (!gdiplus_token) {
         Gdiplus::GdiplusStartupInput input;
         Gdiplus::GdiplusStartup(&gdiplus_token, &input, nullptr);
@@ -61,6 +70,10 @@ void init_graphics()
 
 void shutdown_graphics()
 {
+    for (auto& item : icon_fonts) DeleteObject(item.second);
+    icon_fonts.clear();
+    if (icon_resource) RemoveFontMemResourceEx(icon_resource);
+    icon_resource = nullptr;
     if (gdiplus_token) {
         Gdiplus::GdiplusShutdown(gdiplus_token);
         gdiplus_token = 0;
@@ -109,6 +122,18 @@ unsigned window_dpi(HWND window)
         reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow")));
     const UINT dpi = (window && get_dpi) ? get_dpi(window) : 0;
     return dpi ? dpi : 96;
+}
+
+unsigned dialog_dpi(HMONITOR monitor, unsigned requested, int width, int height)
+{
+    MONITORINFO info{};
+    info.cbSize = sizeof(info);
+    if (!GetMonitorInfoW(monitor, &info)) return requested;
+    // Keep the confirmation buttons on screen on small, high-DPI displays.
+    const RECT& work = info.rcWork;
+    const int fit_x = (work.right - work.left - 16) * 96 / width;
+    const int fit_y = (work.bottom - work.top - 16) * 96 / height;
+    return std::min<unsigned>(requested, std::max(72, std::min(fit_x, fit_y)));
 }
 
 const wchar_t* preferred_mono_face()
@@ -194,6 +219,18 @@ void draw_text(HDC dc, const wchar_t* text, RECT rect, HFONT font, COLORREF colo
     SelectObject(dc, old_font);
 }
 
+void draw_focus(HDC dc, RECT rect, unsigned dpi)
+{
+    InflateRect(&rect, scale(dpi, 3), scale(dpi, 3));
+    Gdiplus::Graphics g(dc);
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    Gdiplus::GraphicsPath path;
+    add_round_rect_path(path, rect.left + 0.5f, rect.top + 0.5f, rect.right - rect.left - 1.0f,
+                        rect.bottom - rect.top - 1.0f, static_cast<float>(scale(dpi, 9)));
+    Gdiplus::Pen pen(gp_color(accent), static_cast<float>(scale(dpi, 1)));
+    g.DrawPath(&pen, &path);
+}
+
 void draw_toggle(HDC dc, const RECT& rect, bool checked, bool hovered, unsigned dpi)
 {
     const float w = static_cast<float>(rect.right - rect.left);
@@ -227,8 +264,21 @@ void draw_toggle(HDC dc, const RECT& rect, bool checked, bool hovered, unsigned 
     g.FillEllipse(&kb, kx, ky, knob, knob);
 }
 
-void draw_icon(HDC dc, Icon icon, const RECT& rect, COLORREF color, unsigned dpi)
+void draw_icon(HDC dc, Icon icon, const RECT& rect, COLORREF color, unsigned dpi, int size)
 {
+    if (icon > Icon::Restore) {
+        const int height = scale(dpi, size);
+        HFONT& font = icon_fonts[height];
+        if (!font) {
+            font = CreateFontW(-height, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                               OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+                               DEFAULT_PITCH, L"Kapsel Icons");
+        }
+        const wchar_t glyph[] = {static_cast<wchar_t>(icon), 0};
+        draw_text(dc, glyph, rect, font, color, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+        return;
+    }
+
     const float cx = (rect.left + rect.right) * 0.5f;
     const float cy = (rect.top + rect.bottom) * 0.5f;
     const float sc = static_cast<float>(dpi ? dpi : 96) / 96.0f;
@@ -238,128 +288,7 @@ void draw_icon(HDC dc, Icon icon, const RECT& rect, COLORREF color, unsigned dpi
     g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
     g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
 
-    const float stroke = std::max(1.25f, s(1.35f));
-    Gdiplus::Pen pen(gp_color(color), stroke);
-    pen.SetStartCap(Gdiplus::LineCapRound);
-    pen.SetEndCap(Gdiplus::LineCapRound);
-    pen.SetLineJoin(Gdiplus::LineJoinRound);
-    Gdiplus::SolidBrush brush(gp_color(color));
-
     switch (icon) {
-    case Icon::Settings: {
-        // Refined Lucide-style gear: smooth center ring + 8 subtle teeth around outer ring
-        const float r_in = s(2.3f);
-        const float r_mid = s(5.1f);
-        const float r_out = s(6.9f);
-        g.DrawEllipse(&pen, cx - r_in, cy - r_in, r_in * 2.0f, r_in * 2.0f);
-        g.DrawEllipse(&pen, cx - r_mid, cy - r_mid, r_mid * 2.0f, r_mid * 2.0f);
-        for (int i = 0; i < 8; ++i) {
-            const float a = static_cast<float>(i) * 3.14159265f / 4.0f;
-            const float ca = std::cos(a);
-            const float sa = std::sin(a);
-            g.DrawLine(&pen, cx + ca * r_mid, cy + sa * r_mid, cx + ca * r_out, cy + sa * r_out);
-        }
-        break;
-    }
-    case Icon::Cpu: {
-        const float sz = s(8.6f);
-        Gdiplus::GraphicsPath body;
-        add_round_rect_path(body, cx - sz * 0.5f, cy - sz * 0.5f, sz, sz, s(1.6f));
-        g.DrawPath(&pen, &body);
-        const float core = s(3.2f);
-        Gdiplus::GraphicsPath inner;
-        add_round_rect_path(inner, cx - core * 0.5f, cy - core * 0.5f, core, core, s(0.6f));
-        g.DrawPath(&pen, &inner);
-        const float pin = s(2.0f);
-        const float off = s(2.1f);
-        const float h = sz * 0.5f;
-        for (float d : {-off, off}) {
-            g.DrawLine(&pen, cx + d, cy - h, cx + d, cy - h - pin);
-            g.DrawLine(&pen, cx + d, cy + h, cx + d, cy + h + pin);
-            g.DrawLine(&pen, cx - h, cy + d, cx - h - pin, cy + d);
-            g.DrawLine(&pen, cx + h, cy + d, cx + h + pin, cy + d);
-        }
-        break;
-    }
-    case Icon::Terminal: {
-        const float w = s(12.0f);
-        const float h = s(9.6f);
-        const float x0 = cx - w * 0.5f;
-        const float y0 = cy - h * 0.5f;
-        g.DrawRectangle(&pen, x0, y0, w, h);
-        g.DrawLine(&pen, cx - s(3.2f), cy - s(2.0f), cx - s(0.8f), cy);
-        g.DrawLine(&pen, cx - s(0.8f), cy, cx - s(3.2f), cy + s(2.0f));
-        g.DrawLine(&pen, cx + s(0.8f), cy + s(2.0f), cx + s(3.4f), cy + s(2.0f));
-        break;
-    }
-    case Icon::Logs: {
-        const float w = s(10.4f);
-        const float h = s(12.4f);
-        Gdiplus::GraphicsPath p;
-        add_round_rect_path(p, cx - w * 0.5f, cy - h * 0.5f, w, h, s(1.8f));
-        g.DrawPath(&pen, &p);
-        g.DrawLine(&pen, cx - s(2.6f), cy - s(2.4f), cx + s(2.6f), cy - s(2.4f));
-        g.DrawLine(&pen, cx - s(2.6f), cy + s(0.2f), cx + s(2.6f), cy + s(0.2f));
-        g.DrawLine(&pen, cx - s(2.6f), cy + s(2.8f), cx + s(1.2f), cy + s(2.8f));
-        break;
-    }
-    case Icon::Play: {
-        const Gdiplus::PointF pts[] = {
-            {cx - s(3.2f), cy - s(4.8f)},
-            {cx + s(4.8f), cy},
-            {cx - s(3.2f), cy + s(4.8f)}
-        };
-        g.FillPolygon(&brush, pts, 3);
-        break;
-    }
-    case Icon::Folder: {
-        const float x0 = cx - s(6.2f);
-        const float y0 = cy - s(4.8f);
-        const float w = s(12.4f);
-        const float h = s(9.6f);
-        Gdiplus::GraphicsPath p;
-        p.AddLine(x0, y0 + s(2.0f), x0, y0 + s(0.5f));
-        p.AddLine(x0, y0 + s(0.5f), x0 + s(4.4f), y0 + s(0.5f));
-        p.AddLine(x0 + s(4.4f), y0 + s(0.5f), x0 + s(6.0f), y0 + s(2.2f));
-        p.AddLine(x0 + s(6.0f), y0 + s(2.2f), x0 + w, y0 + s(2.2f));
-        p.AddLine(x0 + w, y0 + s(2.2f), x0 + w, y0 + h);
-        p.AddLine(x0 + w, y0 + h, x0, y0 + h);
-        p.CloseFigure();
-        g.DrawPath(&pen, &p);
-        break;
-    }
-    case Icon::Refresh: {
-        const float r = s(5.2f);
-        g.DrawArc(&pen, cx - r, cy - r, r * 2.0f, r * 2.0f, -35.0f, 290.0f);
-        g.DrawLine(&pen, cx + s(4.4f), cy - s(5.0f), cx + s(4.6f), cy - s(1.6f));
-        g.DrawLine(&pen, cx + s(4.6f), cy - s(1.6f), cx + s(1.2f), cy - s(2.0f));
-        break;
-    }
-    case Icon::Copy: {
-        Gdiplus::GraphicsPath front;
-        add_round_rect_path(front, cx - s(1.5f), cy - s(1.5f), s(7.2f), s(8.2f), s(1.4f));
-        g.DrawPath(&pen, &front);
-        const Gdiplus::PointF back[] = {
-            {cx - s(1.5f), cy + s(4.4f)},
-            {cx - s(4.8f), cy + s(4.4f)},
-            {cx - s(4.8f), cy - s(5.2f)},
-            {cx + s(2.4f), cy - s(5.2f)},
-            {cx + s(2.4f), cy - s(1.5f)}
-        };
-        g.DrawLines(&pen, back, 5);
-        break;
-    }
-    case Icon::Plus: {
-        const float r = s(4.6f);
-        g.DrawLine(&pen, cx - r, cy, cx + r, cy);
-        g.DrawLine(&pen, cx, cy - r, cx, cy + r);
-        break;
-    }
-    case Icon::Minus: {
-        const float r = s(4.6f);
-        g.DrawLine(&pen, cx - r, cy, cx + r, cy);
-        break;
-    }
     case Icon::Minimize: {
         Gdiplus::Pen thin(gp_color(color), std::max(1.0f, s(1.1f)));
         g.DrawLine(&thin, cx - s(4.8f), cy, cx + s(4.8f), cy);
@@ -392,23 +321,45 @@ void draw_icon(HDC dc, Icon icon, const RECT& rect, COLORREF color, unsigned dpi
         g.DrawLines(&thin, back, 5);
         break;
     }
-    case Icon::Close: {
-        Gdiplus::Pen thin(gp_color(color), std::max(1.15f, s(1.2f)));
-        thin.SetStartCap(Gdiplus::LineCapRound);
-        thin.SetEndCap(Gdiplus::LineCapRound);
-        const float r = s(4.6f);
-        g.DrawLine(&thin, cx - r, cy - r, cx + r, cy + r);
-        g.DrawLine(&thin, cx + r, cy - r, cx - r, cy + r);
-        break;
+    default: break;
     }
-    case Icon::Alert: {
-        const float r = s(6.2f);
-        g.DrawEllipse(&pen, cx - r, cy - r, r * 2.0f, r * 2.0f);
-        g.DrawLine(&pen, cx, cy - s(2.8f), cx, cy + s(0.6f));
-        g.FillEllipse(&brush, cx - s(0.9f), cy + s(2.3f), s(1.8f), s(1.8f));
-        break;
-    }
-    }
+}
+
+void draw_setting_label(HDC dc, unsigned dpi, const RECT& row, Icon icon,
+                        const wchar_t* label, HFONT label_font, const wchar_t* detail, HFONT detail_font)
+{
+    const auto s = [dpi](int v) { return scale(dpi, v); };
+    const int cy = (row.top + row.bottom) / 2;
+    draw_icon(dc, icon, {row.left, row.top, row.left + s(24), row.bottom}, text_secondary, dpi, 20);
+    const int x = row.left + s(38);
+    draw_text(dc, label, {x, cy - s(22), row.right, cy}, label_font, text_primary);
+    draw_text(dc, detail, {x, cy + s(1), row.right, cy + s(22)}, detail_font, text_secondary);
+}
+
+Stepper draw_stepper(HDC dc, unsigned dpi, int right, int center, const wchar_t* value,
+                     HFONT font, ButtonState minus, ButtonState plus)
+{
+    const auto s = [dpi](int v) { return scale(dpi, v); };
+    const RECT box{right - s(164), center - s(17), right, center + s(17)};
+    const Stepper buttons{{box.left, box.top, box.left + s(34), box.bottom},
+                          {right - s(34), box.top, right, box.bottom}};
+    draw_round_rect(dc, box, surface_alt, border_strong, s(8));
+    const auto draw_button = [&](RECT rc, Icon icon, ButtonState state) {
+        const bool hot = state == ButtonState::Hover || state == ButtonState::Pressed;
+        if (hot) {
+            InflateRect(&rc, -s(2), -s(2));
+            const auto bg = state == ButtonState::Pressed ? active_bg : hover_bg;
+            draw_round_rect(dc, rc, bg, bg, s(6));
+        }
+        draw_icon(dc, icon, rc, state == ButtonState::Disabled ? border_strong : hot ? accent : text_primary, dpi, 16);
+    };
+    draw_button(buttons.minus, Icon::Minus, minus);
+    draw_button(buttons.plus, Icon::Plus, plus);
+    for (const int x : {buttons.minus.right, buttons.plus.left})
+        draw_vline(dc, x, center - s(9), center + s(9), border_strong);
+    draw_text(dc, value, {buttons.minus.right, box.top, buttons.plus.left, box.bottom}, font, text_primary,
+              DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    return buttons;
 }
 
 } // namespace theme

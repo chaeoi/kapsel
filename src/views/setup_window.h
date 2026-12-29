@@ -23,7 +23,7 @@ public:
     SetupWindow(const SetupWindow&) = delete;
     SetupWindow& operator=(const SetupWindow&) = delete;
 
-    void show(Mode mode);
+    void show(Mode mode, const AppConfig& config);
     void hide();
     HWND handle() const { return window_; }
     bool visible() const { return window_ && IsWindowVisible(window_); }
@@ -76,4 +76,6 @@ private:
     std::vector<HitBox> boxes_;
     Ctrl hover_ = None;
     Ctrl pressed_ = None;
+    Ctrl focus_ = None;
+    bool keyboard_focus_ = false;
 };

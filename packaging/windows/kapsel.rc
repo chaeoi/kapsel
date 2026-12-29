@@ -5,6 +5,7 @@
 
 1 RT_MANIFEST "kapsel.manifest"
 IDI_KAPSEL ICON "kapsel.ico"
+IDR_ICONS RCDATA "../../third_party/lucide/kapsel-icons.ttf"
 
 1 VERSIONINFO
 FILEVERSION KAPSEL_FILE_VERSION

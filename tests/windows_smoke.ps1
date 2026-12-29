@@ -35,6 +35,13 @@ public static class KapselWindow {
     [DllImport("user32.dll")]
     private static extern bool UpdateWindow(IntPtr window);
 
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string className, string title);
+
+    public static void Enter(IntPtr window) {
+        SendMessage(window, 0x0100, new IntPtr(13), new IntPtr(1));
+    }
+
     public static void Click(IntPtr window, int x, int y) {
         UpdateWindow(window);
         if (!GetClientRect(window, out Rect client)) throw new Exception("Missing window");
@@ -112,6 +119,13 @@ function Open-ReinstallSetup {
     } 'Reinstall setup did not open.'
 }
 
+function Wait-ErrorView {
+    Wait-For {
+        $view = [KapselWindow]::FindWindowEx($mainWindow, [IntPtr]::Zero, 'Kapsel.ErrorView', $null)
+        if ([KapselWindow]::IsWindowVisible($view)) { $view }
+    } 'The expected error view did not appear.'
+}
+
 function Close-KapselWindow {
     $timer = [Diagnostics.Stopwatch]::StartNew()
     [KapselWindow]::Click($mainWindow, -23, 19)
@@ -158,9 +172,21 @@ try {
         $window = [KapselWindow]::FindWindow($app.Id, 'Kapsel.SetupWindow')
         if ([KapselWindow]::IsWindowVisible($window)) { $window }
     } 'Initial setup did not open.'
+    # An unwritable configuration must stop the install before any download.
+    $null = New-Item -ItemType Directory -Path $config -Force
+    [KapselWindow]::Click($setupWindow, 531, 152)
+    [KapselWindow]::Click($setupWindow, 531, 292)
     [KapselWindow]::Click($setupWindow, 484, 517)
-
+    $errorView = Wait-ErrorView
+    if ((Get-Content -Raw $log).Contains('Starting official Debian network installer')) {
+        throw 'Installer started without saving settings.'
+    }
+    Remove-Item -LiteralPath $config
+    [KapselWindow]::Enter($errorView)
     $vm = Wait-Installer
+    if ((Get-Content -Raw $config) -notmatch 'cpus=2' -or (Get-Content -Raw $config) -notmatch 'disk_gib=18') {
+        throw 'Retry discarded the initial hardware settings.'
+    }
     if (Test-Path $disk) { throw 'Unfinished installation was committed.' }
     if ($vm.MainWindowHandle -ne [IntPtr]::Zero) { throw 'Unexpected standalone QEMU window.' }
 
@@ -189,6 +215,12 @@ try {
     $null = Wait-For { (Get-Content -Raw $log).Contains('Session failed (code=11)') } 'Invalid disk was accepted.'
     if ($app.MainWindowTitle -ne 'Kapsel') { throw 'Unexpected window title.' }
     $setupWindow = Open-ReinstallSetup
+    [KapselWindow]::Click($setupWindow, 531, 292)
+    [KapselWindow]::Enter($setupWindow)
+    if ([KapselWindow]::IsWindowVisible($setupWindow) -or (Get-Content $disk) -ne 'preserve-me') {
+        throw 'Enter did not safely cancel reinstallation.'
+    }
+    $setupWindow = Open-ReinstallSetup
     [KapselWindow]::Click($setupWindow, 362, 517)
     if ((Get-Content -Raw $config) -notmatch 'cpus=3' -or (Get-Content $disk) -ne 'preserve-me') {
         throw 'Cancelling reinstallation changed the disk or settings.'
@@ -204,7 +236,40 @@ try {
     if ((Test-Path $disk) -or (Get-Content $backup) -ne 'unrelated') {
         throw 'Interrupted reinstall restored the old disk or affected an unrelated file.'
     }
-    Write-Host 'Verified installer startup, single instance, immediate close and reset before reinstall.'
+    # Block config replacement after deleting a disposable disk. Retry must not delete twice.
+    Set-Content $disk 'old-disk' -Encoding ascii
+    Set-Content $config "[hardware]`ndisk_gib=42" -Encoding ascii
+    $app = Start-Process -FilePath $program -WorkingDirectory $Root -PassThru
+    $mainWindow = Wait-For {
+        $window = [KapselWindow]::FindWindow($app.Id, 'Kapsel.Window.')
+        if ([KapselWindow]::IsWindowVisible($window)) { $window }
+    } 'Kapsel did not reopen with the old hardware settings.'
+    $null = Wait-ErrorView
+    $setupWindow = Open-ReinstallSetup
+    $hold = [IO.File]::Open($config, 'Open', 'Read', 'Read')
+    try {
+        [KapselWindow]::Click($setupWindow, 531, 292)
+        [KapselWindow]::Click($setupWindow, 484, 517)
+        $errorView = Wait-ErrorView
+        if (Test-Path $disk) { throw 'The reset did not remove the disposable disk.' }
+    } finally {
+        $hold.Dispose()
+    }
+    $resets = ([regex]::Matches((Get-Content -Raw $log), 'Reset: no previous system disk')).Count
+    if (Test-Path $installLog) { Remove-Item -LiteralPath $installLog }
+    [KapselWindow]::Enter($errorView)
+    $vm = Wait-Installer
+    if ((Get-Content -Raw $config) -notmatch 'disk_gib=18' -or
+        ([regex]::Matches((Get-Content -Raw $log), 'Reset: no previous system disk')).Count -ne $resets) {
+        throw 'Retry changed disk capacity or repeated the destructive reset.'
+    }
+    Stop-Process -Id $app.Id -Force
+    if (-not $app.WaitForExit(5000) -or -not $vm.WaitForExit(5000)) {
+        throw 'Installer outlived the parent process.'
+    }
+    $lock = [IO.File]::Open((Join-Path $Root 'data/session.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+    $lock.Dispose()
+    Write-Host 'Verified installer, persistence, cancellation, single instance, reset, retry and process cleanup.'
 } finally {
     foreach ($path in @($log, $qemuLog)) {
         if (Test-Path $path) { Get-Content $path }

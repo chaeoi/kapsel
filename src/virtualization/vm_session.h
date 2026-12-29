@@ -21,7 +21,7 @@ public:
 
     bool start(AppConfig config, uint16_t cols, uint16_t rows, bool reinstall);
     void stop();
-    void send_console_input(const char* bytes, size_t length);
+    bool send_console_input(const char* bytes, size_t length);
     void resize_console(uint16_t cols, uint16_t rows);
     bool take_console_output(std::string& out);
 

@@ -34,8 +34,8 @@ void AppWindow::rebuild_fonts()
     if (font_title_) DeleteObject(font_title_);
     if (font_sub_) DeleteObject(font_sub_);
 
-    font_title_  = theme::make_ui_font(dpi_, 9, FW_SEMIBOLD);
-    font_sub_    = theme::make_ui_font(dpi_, 8, FW_NORMAL);
+    font_title_  = theme::make_ui_font(dpi_, 10, FW_SEMIBOLD);
+    font_sub_    = theme::make_ui_font(dpi_, 9, FW_NORMAL);
 }
 
 void AppWindow::set_dpi(unsigned dpi)
@@ -65,13 +65,15 @@ bool AppWindow::create(HINSTANCE instance, const wchar_t* window_class, int show
     dpi_ = GetDpiForSystem();
     if (!dpi_) dpi_ = 96;
 
-    const int width = px(1000);
-    const int height = px(650);
+    int width = px(1000);
+    int height = px(650);
     constexpr DWORD style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
     int x = CW_USEDEFAULT;
     int y = CW_USEDEFAULT;
     RECT work{};
     if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0)) {
+        width = std::min<int>(width, work.right - work.left);
+        height = std::min<int>(height, work.bottom - work.top);
         x = work.left + std::max<LONG>(0, ((work.right - work.left) - width) / 2);
         y = work.top + std::max<LONG>(0, ((work.bottom - work.top) - height) / 2);
     }
@@ -117,6 +119,7 @@ void AppWindow::start_vm(bool reinstall)
 {
     if (state_ != VmState::Stopped) return;
     error_text_.clear();
+    install_failed_ = false;
     guest_title_.clear();
     terminal_->reset();
     terminal_->set_placeholder(reinstall ? L"正在重装 Debian 13…" : L"正在启动 Debian 13…");
@@ -167,7 +170,7 @@ void AppWindow::open_setup(SetupWindow::Mode mode)
     if (!setup_win_ || state_ == VmState::Reinstalling || after_stop_ != AfterStop::None) return;
     setup_mode_ = mode;
     if (settings_win_ && settings_win_->visible()) settings_win_->hide();
-    setup_win_->show(mode);
+    setup_win_->show(mode, mode == SetupWindow::Mode::Initial ? config_ : AppConfig{});
     InvalidateRect(window_, nullptr, FALSE);
 }
 
@@ -177,7 +180,6 @@ void AppWindow::on_setup_confirm(const AppConfig& config)
     if (setup_mode_ == SetupWindow::Mode::Initial) {
         if (state_ != VmState::Stopped) return;
         config_ = config;
-        write_config(directory_, config_);
         start_vm(false);
     } else {
         install_config_ = config;
@@ -213,7 +215,7 @@ void AppWindow::focus_active_view()
 
 void AppWindow::refresh_views()
 {
-    if (error_view_) error_view_->update(error_text_);
+    if (error_view_) error_view_->update(error_text_, install_failed_);
     if (settings_win_) settings_win_->set_state(config_, state_ != VmState::Stopped);
     InvalidateRect(window_, nullptr, FALSE);
 }
@@ -305,6 +307,7 @@ void AppWindow::on_vm_state(VmState next, LPARAM detail)
         config_ = install_config_;
         terminal_->set_font_size(config_.font_size);
     }
+    install_failed_ = next == VmState::Stopped && (state_ == VmState::Preparing || state_ == VmState::Reinstalling);
     state_ = next;
     switch (next) {
     case VmState::Preparing:
@@ -368,7 +371,11 @@ void AppWindow::paint_chrome()
         if (title_icon_) {
             DrawIconEx(dc, lx, (bar_h - ico_sz) / 2, title_icon_, ico_sz, ico_sz, 0, nullptr, DI_NORMAL);
         }
-        lx += ico_sz + px(10);
+        lx += ico_sz + px(8);
+        theme::draw_text(dc, L"Kapsel", {lx, 0, lx + px(58), bar_h}, font_title_, theme::text_primary);
+        lx += px(61);
+        theme::draw_vline(dc, lx, px(12), bar_h - px(12), theme::border_strong);
+        lx += px(15);
 
         const int right_bound = rc_restart_.left - px(12);
         const COLORREF dot =
@@ -387,10 +394,11 @@ void AppWindow::paint_chrome()
         else if (after_stop_ == AfterStop::Restart) sub = L"重启中…";
         else if (state_ == VmState::Starting) sub = L"启动中…";
         else if (state_ == VmState::Reinstalling) sub = L"重装中…";
-        else if (state_ == VmState::Running) sub = guest_title_;
+        else if (state_ == VmState::Running) sub = guest_title_.empty() ? L"Debian 13" : guest_title_;
+        else sub = error_text_.empty() ? L"等待配置" : L"已停止";
 
         if (!sub.empty() && lx < right_bound) {
-            theme::draw_text(dc, sub.c_str(), {lx, 0, right_bound, bar_h}, font_sub_, theme::text_muted);
+            theme::draw_text(dc, sub.c_str(), {lx, 0, right_bound, bar_h}, font_sub_, theme::text_secondary);
         }
 
         if (state_ == VmState::Running) {
@@ -415,9 +423,9 @@ void AppWindow::paint_chrome()
                                        (prs || open) ? theme::active_bg : theme::hover_bg,
                                        (prs || open) ? theme::border_strong : theme::border_subtle, px(7));
             }
-            const COLORREF col = state_ == VmState::Reinstalling ? theme::text_muted :
+            const COLORREF col = (state_ == VmState::Reinstalling || setup_win_->visible()) ? theme::text_muted :
                                  open ? theme::accent : hov ? theme::text_primary : theme::text_secondary;
-            theme::draw_icon(dc, theme::Icon::Settings, rc_settings_, col, dpi_);
+            theme::draw_icon(dc, theme::Icon::Settings, rc_settings_, col, dpi_, 20);
         }
 
         // Subtle separator + native caption controls
@@ -466,7 +474,8 @@ LRESULT AppWindow::handle(UINT message, WPARAM wp, LPARAM lp)
 
         TerminalView::Callbacks tcb{};
         tcb.on_input = [this](const char* data, size_t len) {
-            if (session_ && state_ == VmState::Running) session_->send_console_input(data, len);
+            if (session_ && state_ == VmState::Running && !session_->send_console_input(data, len))
+                terminal_->show_notice(L"输入队列已满，本次输入未发送，请稍后重试");
         };
         tcb.on_resize = [this](uint16_t cols, uint16_t rows) {
             if (session_) session_->resize_console(cols, rows);
@@ -474,7 +483,7 @@ LRESULT AppWindow::handle(UINT message, WPARAM wp, LPARAM lp)
         tcb.on_font_size = [this](unsigned pt) {
             if (state_ == VmState::Reinstalling || config_.font_size == pt) return;
             config_.font_size = pt;
-            write_config(directory_, config_);
+            if (!write_config(directory_, config_)) terminal_->show_notice(L"字号仅在本次会话生效，无法保存配置");
             if (settings_win_) settings_win_->set_state(config_, state_ != VmState::Stopped);
         };
         tcb.on_title = [this](const std::wstring& title) {
@@ -496,11 +505,14 @@ LRESULT AppWindow::handle(UINT message, WPARAM wp, LPARAM lp)
         };
         swcb.on_change = [this](const AppConfig& updated) {
             const bool font_changed = updated.font_size != config_.font_size;
+            if (!write_config(directory_, updated)) {
+                refresh_views();
+                return false;
+            }
             config_ = updated;
-            const bool saved = write_config(directory_, config_);
             if (font_changed && terminal_) terminal_->set_font_size(config_.font_size);
             refresh_views();
-            return saved;
+            return true;
         };
         swcb.on_open_data_folder = [this] { open_path(directory_ + L"\\data"); };
         swcb.on_open_logs_folder = [this] { open_path(session_->log_folder()); };
@@ -658,16 +670,16 @@ LRESULT AppWindow::handle(UINT message, WPARAM wp, LPARAM lp)
         return 0;
 
     case VM_INSTALL_PROGRESS: {
-        if (after_stop_ != AfterStop::None) return 0;
+        if (after_stop_ != AfterStop::None || state_ != VmState::Preparing) return 0;
         std::wstring label;
         const auto phase = static_cast<InstallPhase>(wp);
         switch (phase) {
         case InstallPhase::Checking: label = L"正在获取 Debian 官方校验清单…"; break;
         case InstallPhase::Kernel: label = L"正在下载 Debian 内核…"; break;
         case InstallPhase::Initrd: label = L"正在下载 Debian 安装程序…"; break;
-        case InstallPhase::Network: label = L"正在启动安装程序并下载组件…"; break;
+        case InstallPhase::Network: label = L"正在配置网络并下载组件…"; break;
         case InstallPhase::Partitioning: label = L"正在初始化新系统盘…"; break;
-        case InstallPhase::Base: label = L"正在下载并安装 Debian 基础系统…"; break;
+        case InstallPhase::Base: label = L"正在安装 Debian 基础系统…"; break;
         case InstallPhase::Packages: label = L"正在配置软件包…"; break;
         case InstallPhase::Finishing: label = L"正在完成系统配置…"; break;
         }
@@ -677,7 +689,9 @@ LRESULT AppWindow::handle(UINT message, WPARAM wp, LPARAM lp)
         } else if (lp) {
             label += L"  " + std::to_wstring(lp) + L" MiB";
         }
-        terminal_->set_placeholder(std::move(label));
+        const int step = phase < InstallPhase::Network ? 0 : phase < InstallPhase::Base ? 1 :
+                         phase < InstallPhase::Finishing ? 2 : 3;
+        terminal_->set_placeholder(std::move(label), step);
         return 0;
     }
 

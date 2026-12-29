@@ -59,10 +59,10 @@ void SetupWindow::rebuild_fonts()
     if (font_val_) DeleteObject(font_val_);
 
     font_title_ = theme::make_ui_font(dpi_, 10, FW_SEMIBOLD);
-    font_h2_    = theme::make_ui_font(dpi_, 13, FW_SEMIBOLD);
-    font_label_ = theme::make_ui_font(dpi_, 9, FW_NORMAL);
-    font_desc_  = theme::make_ui_font(dpi_, 8, FW_NORMAL);
-    font_val_   = theme::make_mono_font(dpi_, 9, FW_SEMIBOLD);
+    font_h2_    = theme::make_ui_font(dpi_, 15, FW_SEMIBOLD);
+    font_label_ = theme::make_ui_font(dpi_, 10, FW_NORMAL);
+    font_desc_  = theme::make_ui_font(dpi_, 9, FW_NORMAL);
+    font_val_   = theme::make_mono_font(dpi_, 10, FW_NORMAL);
 }
 
 void SetupWindow::set_dpi(unsigned dpi)
@@ -86,13 +86,15 @@ void SetupWindow::center_over_owner()
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &area, 0);
     }
     RECT dlg{};
+    HMONITOR mon = MonitorFromWindow(owner_ ? owner_ : window_, MONITOR_DEFAULTTONEAREST);
+    const auto dpi = theme::dialog_dpi(mon, theme::window_dpi(owner_), 576, 552);
+    if (dpi_ != dpi) set_dpi(dpi);
     GetWindowRect(window_, &dlg);
     const int dw = dlg.right - dlg.left;
     const int dh = dlg.bottom - dlg.top;
     int x = area.left + ((area.right - area.left) - dw) / 2;
     int y = area.top + ((area.bottom - area.top) - dh) / 2;
 
-    HMONITOR mon = MonitorFromWindow(owner_ ? owner_ : window_, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
     if (mon && GetMonitorInfoW(mon, &mi)) {
@@ -106,11 +108,13 @@ void SetupWindow::center_over_owner()
     SetWindowPos(window_, HWND_TOP, x, y, 0, 0, SWP_NOSIZE);
 }
 
-void SetupWindow::show(Mode mode)
+void SetupWindow::show(Mode mode, const AppConfig& config)
 {
     if (!window_) return;
     mode_ = mode;
-    config_ = AppConfig{};
+    config_ = config;
+    focus_ = mode == Mode::Reinstall ? Cancel : Confirm;
+    keyboard_focus_ = mode == Mode::Reinstall;
     hover_ = pressed_ = None;
     SetWindowTextW(window_, mode == Mode::Initial ? L"Kapsel 安装配置" : L"Kapsel 重装 Debian");
     center_over_owner();
@@ -164,7 +168,7 @@ void SetupWindow::activate(Ctrl id)
         if (config_.cpus < 64) ++config_.cpus;
         break;
     case MemMinus:
-        config_.memory_mib = config_.memory_mib > 256 ? config_.memory_mib - 256 : 256;
+        config_.memory_mib = config_.memory_mib > 512 ? config_.memory_mib - 256 : 256;
         break;
     case MemPlus:
         config_.memory_mib = std::min(262144u, config_.memory_mib + 256u);
@@ -207,8 +211,9 @@ void SetupWindow::paint()
         theme::fill_rect(dc, {0, 0, client.right, hdr_h}, theme::chrome_bg);
         theme::draw_hline(dc, 0, client.right, hdr_h - 1, theme::border_subtle);
 
-        theme::draw_text(dc, danger ? L"重装 Debian" : L"安装 Debian 13",
-                         {s(18), 0, client.right - s(56), hdr_h}, font_title_, theme::text_primary);
+        theme::draw_icon(dc, theme::Icon::Terminal, {s(16), 0, s(38), hdr_h}, theme::accent, dpi_, 20);
+        theme::draw_text(dc, danger ? L"重装 Debian 13" : L"安装 Debian 13",
+                         {s(46), 0, client.right - s(56), hdr_h}, font_title_, theme::text_primary);
 
         RECT close_rc{client.right - s(44), 0, client.right, hdr_h - 1};
         boxes_.push_back({BtnClose, close_rc});
@@ -220,102 +225,56 @@ void SetupWindow::paint()
                                                                      : theme::text_secondary,
                          dpi_);
 
-        int y = hdr_h + s(22);
-        theme::draw_text(dc, L"虚拟硬件配置", {x0, y, x1, y + s(26)}, font_h2_, theme::text_primary);
-        y += s(32);
-        theme::draw_text(dc,
-                         danger ? L"重新选择配置，确认后将删除旧系统盘并从头安装。"
-                                : L"确认后将从 Debian 官方源联网下载并安装系统。",
-                         {x0, y, x1, y + s(20)}, font_desc_, theme::text_secondary);
-        y += s(28);
+        theme::draw_text(dc, L"配置虚拟硬件", {x0, s(56), x1, s(88)}, font_h2_, theme::text_primary);
+        theme::draw_text(dc, danger ? L"请先备份重要文件，再为新系统选择硬件配置。"
+                                    : L"安装后仍可调整处理器、内存和硬件加速。",
+                         {x0, s(90), x1, s(112)}, font_desc_, theme::text_secondary);
 
-        auto draw_icon_btn = [&](Ctrl id, const RECT& r, theme::Icon icon) {
-            boxes_.push_back({id, r});
-            const bool hov = hover_ == id;
-            const bool prs = pressed_ == id;
-            theme::draw_round_rect(dc, r,
-                                   prs ? theme::active_bg : hov ? theme::hover_bg : theme::surface_bg,
-                                   (hov || prs) ? theme::border_strong : theme::border_subtle, s(6));
-            theme::draw_icon(dc, icon, r, theme::text_primary, dpi_);
+        const auto state = [&](Ctrl id, bool enabled) {
+            using State = theme::ButtonState;
+            return !enabled ? State::Disabled : pressed_ == id ? State::Pressed :
+                   hover_ == id ? State::Hover : State::Normal;
         };
-        auto draw_stepper = [&](Ctrl minus_id, Ctrl plus_id, const std::wstring& value,
-                                int value_w, int row_y) {
-            const int bw = s(28);
-            const int cy = row_y + (s(60) - bw) / 2;
-            RECT plus{x1 - bw, cy, x1, cy + bw};
-            RECT val{plus.left - value_w, cy, plus.left, cy + bw};
-            RECT minus{val.left - bw, cy, val.left, cy + bw};
-            draw_icon_btn(minus_id, minus, theme::Icon::Minus);
-            theme::draw_text(dc, value.c_str(), val, font_val_, theme::text_primary,
-                             DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-            draw_icon_btn(plus_id, plus, theme::Icon::Plus);
+        const auto field = [&](int cy, theme::Icon icon, const wchar_t* label, const std::wstring& detail,
+                               Ctrl minus, Ctrl plus, unsigned value, unsigned low, unsigned high,
+                               const wchar_t* unit) {
+            theme::draw_setting_label(dc, dpi_, {x0, cy - s(34), x1 - s(178), cy + s(34)}, icon,
+                                      label, font_label_, detail.c_str(), font_desc_);
+            const auto text = std::to_wstring(value) + unit;
+            const auto buttons = theme::draw_stepper(dc, dpi_, x1, cy, text.c_str(), font_val_,
+                                                     state(minus, value > low), state(plus, value < high));
+            boxes_.push_back({minus, buttons.minus});
+            boxes_.push_back({plus, buttons.plus});
+            theme::draw_hline(dc, x0, x1, cy + s(34), theme::border_subtle);
         };
+        field(s(152), theme::Icon::Cpu, L"处理器核心数", L"本机有 " + std::to_wstring(host_.logical_cpus) + L" 个逻辑核心",
+              CpuMinus, CpuPlus, config_.cpus, 1, 64, L"");
+        field(s(222), theme::Icon::Memory, L"内存", L"本机共有 " + std::to_wstring(host_.memory_mib) + L" MiB 内存",
+              MemMinus, MemPlus, config_.memory_mib, 256, 262144, L" MiB");
+        field(s(292), theme::Icon::Disk, L"系统盘容量", L"按实际写入量占用本机空间",
+              DiskMinus, DiskPlus, config_.disk_gib, kMinDiskGib, kMaxDiskGib, L" GiB");
+        theme::draw_setting_label(dc, dpi_, {x0, s(328), x1 - s(58), s(396)}, theme::Icon::Acceleration,
+                                  L"WHPX 硬件加速", font_label_, L"不可用时自动切换到 TCG 软件模拟", font_desc_);
+        const RECT toggle{x1 - s(42), s(350), x1, s(374)};
+        boxes_.push_back({WhpxToggle, toggle});
+        theme::draw_toggle(dc, toggle, config_.whpx, hover_ == WhpxToggle, dpi_);
 
-        // CPU
-        theme::draw_text(dc, L"虚拟 CPU 核心数", {x0, y + s(6), x1 - s(160), y + s(26)},
-                         font_label_, theme::text_primary);
-        const std::wstring cpu_sub = L"宿主机共有 " + std::to_wstring(host_.logical_cpus) + L" 个逻辑核心";
-        theme::draw_text(dc, cpu_sub.c_str(), {x0, y + s(28), x1 - s(160), y + s(46)},
-                         font_desc_, theme::text_muted);
-        draw_stepper(CpuMinus, CpuPlus, std::to_wstring(config_.cpus), s(52), y);
-        y += s(60);
-        theme::draw_hline(dc, x0, x1, y, theme::border_subtle);
-        y += s(10);
-
-        // Memory
-        theme::draw_text(dc, L"内存大小", {x0, y + s(6), x1 - s(160), y + s(26)},
-                         font_label_, theme::text_primary);
-        const std::wstring mem_sub = L"宿主机物理内存 " + std::to_wstring(host_.memory_mib) + L" MiB";
-        theme::draw_text(dc, mem_sub.c_str(), {x0, y + s(28), x1 - s(160), y + s(46)},
-                         font_desc_, theme::text_muted);
-        draw_stepper(MemMinus, MemPlus, std::to_wstring(config_.memory_mib) + L" MiB", s(96), y);
-        y += s(60);
-        theme::draw_hline(dc, x0, x1, y, theme::border_subtle);
-        y += s(10);
-
-        // Disk
-        theme::draw_text(dc, L"虚拟硬盘容量", {x0, y + s(6), x1 - s(160), y + s(26)},
-                         font_label_, theme::text_primary);
-        theme::draw_text(dc, L"按实际写入量占用宿主机空间", {x0, y + s(28), x1 - s(160), y + s(46)},
-                         font_desc_, theme::text_muted);
-        draw_stepper(DiskMinus, DiskPlus, std::to_wstring(config_.disk_gib) + L" GiB", s(84), y);
-        y += s(60);
-        theme::draw_hline(dc, x0, x1, y, theme::border_subtle);
-        y += s(10);
-
-        // WHPX
-        theme::draw_text(dc, L"优先使用 WHPX 硬件加速", {x0, y + s(6), x1 - s(64), y + s(26)},
-                         font_label_, theme::text_primary);
-        theme::draw_text(dc, L"Windows Hypervisor Platform 不可用时自动回退至 TCG",
-                         {x0, y + s(28), x1 - s(64), y + s(46)}, font_desc_, theme::text_muted);
-        {
-            const int tw = s(42);
-            const int th = s(23);
-            RECT tog{x1 - tw, y + (s(60) - th) / 2, x1, y + (s(60) + th) / 2};
-            boxes_.push_back({WhpxToggle, tog});
-            theme::draw_toggle(dc, tog, config_.whpx, hover_ == WhpxToggle, dpi_);
-        }
-        y += s(64);
-
-        // Notice
-        RECT notice{x0, y, x1, y + s(62)};
-        theme::draw_round_rect(dc, notice,
-                               danger ? theme::danger_bg : theme::surface_alt,
-                               danger ? theme::danger_border : theme::border_subtle, s(9));
-        theme::draw_icon(dc, theme::Icon::Alert,
-                         {notice.left + s(14), notice.top, notice.left + s(34), notice.bottom},
-                         danger ? theme::danger_text : theme::text_muted, dpi_);
-        theme::draw_text(dc,
-                         danger ? L"将删除旧系统盘和旧设置，且无法恢复。"
-                                : L"安装需要联网，耗时取决于网络和虚拟化性能。",
-                         {notice.left + s(42), notice.top + s(10), notice.right - s(14), notice.top + s(32)},
-                         font_label_, danger ? theme::danger_text : theme::text_primary);
-        theme::draw_text(dc, L"中断后再次打开会重新开始安装。",
-                         {notice.left + s(42), notice.top + s(32), notice.right - s(14), notice.bottom - s(8)},
-                         font_desc_, danger ? theme::danger_text : theme::text_muted);
+        const RECT notice{x0, s(404), x1, s(466)};
+        const auto bg = danger ? theme::danger_bg : theme::accent_bg;
+        theme::draw_round_rect(dc, notice, bg, danger ? theme::danger_border : bg, s(9));
+        theme::draw_icon(dc, danger ? theme::Icon::Alert : theme::Icon::Info,
+                         {x0 + s(14), notice.top, x0 + s(36), notice.bottom},
+                         danger ? theme::danger_text : theme::accent, dpi_, 20);
+        theme::draw_text(dc, danger ? L"原系统盘和设置将被永久删除" : L"安装期间请保持联网",
+                         {x0 + s(48), s(412), x1 - s(12), s(434)}, font_label_,
+                         danger ? theme::danger_text : theme::text_primary);
+        theme::draw_text(dc, danger ? L"确认后立即删除，即使安装中断也无法恢复。"
+                                    : L"将从 Debian 官方源下载系统。中断后需重新安装。",
+                         {x0 + s(48), s(434), x1 - s(12), s(457)}, font_desc_,
+                         danger ? theme::danger_text : theme::text_secondary);
 
         // Buttons
-        const int btn_h = s(34);
+        const int btn_h = s(36);
         const int btn_y = client.bottom - s(18) - btn_h;
         const int confirm_w = s(128);
         const int cancel_w = s(96);
@@ -343,6 +302,10 @@ void SetupWindow::paint()
                          danger ? theme::danger_text : theme::accent_ink,
                          DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
 
+        if (keyboard_focus_ && GetFocus() == window_) {
+            for (const auto& box : boxes_)
+                if (focus_ == box.id) theme::draw_focus(dc, box.rect, dpi_);
+        }
         theme::draw_hline(dc, 0, client.right, 0, theme::border_strong);
         theme::draw_hline(dc, 0, client.right, client.bottom - 1, theme::border_strong);
         theme::draw_vline(dc, 0, 0, client.bottom, theme::border_strong);
@@ -378,10 +341,10 @@ LRESULT SetupWindow::handle(UINT message, WPARAM wp, LPARAM lp)
         return HTCLIENT;
     }
     case WM_DPICHANGED: {
-        set_dpi(HIWORD(wp));
         const auto& r = *reinterpret_cast<const RECT*>(lp);
-        SetWindowPos(window_, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top,
-                     SWP_NOZORDER | SWP_NOACTIVATE);
+        const auto monitor = MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST);
+        set_dpi(theme::dialog_dpi(monitor, HIWORD(wp), 576, 552));
+        SetWindowPos(window_, nullptr, r.left, r.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         return 0;
     }
     case WM_MOUSEMOVE: {
@@ -401,6 +364,9 @@ LRESULT SetupWindow::handle(UINT message, WPARAM wp, LPARAM lp)
         }
         return 0;
     case WM_LBUTTONDOWN: {
+        focus_ = mode_ == Mode::Reinstall ? Cancel : Confirm;
+        keyboard_focus_ = false;
+        InvalidateRect(window_, nullptr, FALSE);
         SetFocus(window_);
         const Ctrl hit = hit_test({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
         if (hit != None) {
@@ -426,9 +392,27 @@ LRESULT SetupWindow::handle(UINT message, WPARAM wp, LPARAM lp)
             InvalidateRect(window_, nullptr, FALSE);
         }
         return 0;
+    case WM_KILLFOCUS:
+        if (mode_ == Mode::Reinstall) focus_ = Cancel;
+        InvalidateRect(window_, nullptr, FALSE);
+        return 0;
+    case WM_SETFOCUS:
+        InvalidateRect(window_, nullptr, FALSE);
+        return 0;
     case WM_KEYDOWN:
         if (wp == VK_ESCAPE) { request_cancel(); return 0; }
-        if (wp == VK_RETURN) { request_confirm(); return 0; }
+        if (wp == VK_TAB) {
+            const bool reverse = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            const int next = static_cast<int>(focus_) + (reverse ? -1 : 1);
+            focus_ = next > Confirm ? CpuMinus : next < CpuMinus ? Confirm : static_cast<Ctrl>(next);
+            keyboard_focus_ = true;
+            InvalidateRect(window_, nullptr, FALSE);
+            return 0;
+        }
+        if (wp == VK_RETURN || wp == VK_SPACE) {
+            if (!(lp & (1L << 30)) && pressed_ == None) activate(focus_);
+            return 0;
+        }
         break;
     case WM_CLOSE:
         request_cancel();

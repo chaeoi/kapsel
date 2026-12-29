@@ -40,7 +40,7 @@ std::wstring quote(const std::wstring& argument)
     return result + L'"';
 }
 
-HANDLE run_process(const std::wstring& directory, const std::wstring& executable,
+HANDLE run_process(HANDLE job, const std::wstring& directory, const std::wstring& executable,
                    const std::vector<std::wstring>& arguments, HANDLE output, HANDLE input)
 {
     std::wstring command = quote(executable);
@@ -55,9 +55,18 @@ HANDLE run_process(const std::wstring& directory, const std::wstring& executable
     info.hStdError = output;
     PROCESS_INFORMATION process{};
     if (!CreateProcessW((directory + L'\\' + executable).c_str(), command.data(),
-                        nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
+                        nullptr, nullptr, TRUE, CREATE_NO_WINDOW | CREATE_SUSPENDED,
                         nullptr, directory.c_str(), &info, &process))
         return nullptr;
+    // Never let QEMU touch the disk before it belongs to our kill-on-close job.
+    if (!AssignProcessToJobObject(job, process.hProcess) || ResumeThread(process.hThread) == DWORD(-1)) {
+        const DWORD error = GetLastError();
+        TerminateProcess(process.hProcess, 1);
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+        SetLastError(error);
+        return nullptr;
+    }
     CloseHandle(process.hThread);
     return process.hProcess;
 }
@@ -177,7 +186,7 @@ private:
     bool booting_disk_ = false;
 };
 
-DWORD run_installer(const std::wstring& directory, const std::wstring& name,
+DWORD run_installer(HANDLE job, const std::wstring& directory, const std::wstring& name,
                     HWND window, HANDLE cancel, HANDLE log, HANDLE input,
                     const AppConfig& config, std::wstring& error)
 {
@@ -205,17 +214,17 @@ DWORD run_installer(const std::wstring& directory, const std::wstring& name,
             L"-append", L"priority=critical console=ttyS0,115200n8 DEBIAN_FRONTEND=text fb=false ---"};
         if (config.whpx) args.insert(args.end(), {L"-accel", L"whpx"});
         args.insert(args.end(), {L"-accel", L"tcg"});
-        Handle process(run_process(directory, L"runtime\\qemu-system-x86_64.exe", args, log, input));
+        Handle process(run_process(job, directory, L"runtime\\qemu-system-x86_64.exe", args, log, input));
         if (!process.valid()) {
             status = GetLastError();
         } else {
-            status = wait_for_installer(process, window, cancel, output, marker);
+            status = wait_for_installer(process, window, cancel, output, marker, &error);
             if (WaitForSingleObject(process, 0) == WAIT_TIMEOUT) {
                 TerminateProcess(process, 1);
                 WaitForSingleObject(process, 3000);
             }
         }
-        if (status) error = L"Debian 自动安装失败，请检查网络和运行日志中的 install.log。";
+        if (status && error.empty()) error = L"请检查网络和运行日志中的 install.log，然后重试。";
     }
     DeleteFileW((temp + L".linux").c_str());
     DeleteFileW((temp + L".initrd").c_str());
@@ -256,13 +265,9 @@ DWORD WINAPI console_pump_entry(void* context)
             ResetEvent(read_ev);
             DWORD count = 0;
             if (ReadFile(ctx->pipe, read_buf, sizeof(read_buf), &count, &read_io)) {
-                if (count) {
-                    ctx->on_output(read_buf, count);
-                    continue;
-                }
-                break;
-            }
-            if (GetLastError() == ERROR_IO_PENDING) {
+                if (!count) break;
+                ctx->on_output(read_buf, count);
+            } else if (GetLastError() == ERROR_IO_PENDING) {
                 reading = true;
             } else {
                 break;
@@ -296,14 +301,16 @@ DWORD WINAPI console_pump_entry(void* context)
         HANDLE waits[4];
         DWORD count = 0;
         waits[count++] = ctx->stop;
-        const DWORD read_idx = reading ? count++ : 99;
-        if (reading) waits[read_idx] = read_ev;
+        // A busy guest must not starve pending paste writes with continuous output.
         const DWORD write_idx = writing ? count++ : 99;
         if (writing) waits[write_idx] = write_ev;
+        const DWORD read_idx = reading ? count++ : 99;
+        if (reading) waits[read_idx] = read_ev;
         const DWORD input_idx = !writing ? count++ : 99;
         if (!writing) waits[input_idx] = ctx->input_event;
 
-        const DWORD signaled = WaitForMultipleObjects(count, waits, FALSE, INFINITE);
+        const DWORD signaled = WaitForMultipleObjects(count, waits, FALSE, reading ? INFINITE : 0);
+        if (signaled == WAIT_TIMEOUT) continue;
         if (signaled == WAIT_OBJECT_0 || signaled == WAIT_FAILED) break;
         const DWORD idx = signaled - WAIT_OBJECT_0;
         if (idx == read_idx) {
@@ -394,14 +401,16 @@ void VmSession::stop()
     if (abort_) SetEvent(abort_);
 }
 
-void VmSession::send_console_input(const char* bytes, size_t length)
+bool VmSession::send_console_input(const char* bytes, size_t length)
 {
-    if (!bytes || !length || !input_event_) return;
+    constexpr size_t limit = 4 * 1024 * 1024;
+    if (!bytes || !length || !input_event_) return false;
     AcquireSRWLockExclusive(&input_lock_);
-    if (input_buffer_.size() < 65536)
-        input_buffer_.append(bytes, length);
+    const bool fits = length <= limit - input_buffer_.size();
+    if (fits) input_buffer_.append(bytes, length);
     ReleaseSRWLockExclusive(&input_lock_);
-    SetEvent(input_event_);
+    if (fits) SetEvent(input_event_);
+    return fits;
 }
 
 void VmSession::resize_console(uint16_t cols, uint16_t rows)
@@ -485,6 +494,13 @@ DWORD VmSession::worker()
         report_failure(L"无法锁定虚拟机目录。请检查是否已有会话在使用该目录。", GetLastError());
         return 0;
     }
+    Handle job(CreateJobObjectW(nullptr, nullptr));
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!job.valid() || !SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
+        report_failure(L"无法创建虚拟机进程组，请检查系统的进程限制。", GetLastError());
+        return 0;
+    }
     SessionLog diagnostics(logs, config_.debug);
     if (!diagnostics.available()) {
         report_failure(L"无法写入 data/logs/kapsel.log。", ERROR_ACCESS_DENIED);
@@ -510,27 +526,29 @@ DWORD VmSession::worker()
                 }
             }
             diagnostics.write(LogLevel::Info, "Reset: no previous system disk");
-            if (!DeleteFileW((folder + L"\\config.ini").c_str())) {
-                const DWORD code = GetLastError();
-                if (code != ERROR_FILE_NOT_FOUND) {
-                    error = L"系统盘已清空，但无法重置 data/config.ini。请检查文件权限。";
-                    return code;
-                }
-            }
-            const AppConfig defaults{};
-            if ((config_.cpus != defaults.cpus || config_.memory_mib != defaults.memory_mib ||
-                 config_.disk_gib != defaults.disk_gib || config_.whpx != defaults.whpx) &&
-                !write_config(directory_, config_)) {
-                error = L"系统盘已清空，但无法保存新的硬件设置。请检查 data 目录权限。";
-                return ERROR_WRITE_FAULT;
-            }
         }
         const bool initialize = !file_exists(disk_path);
         if (reinstall_ && !initialize) {
             error = L"系统盘仍在使用，无法重新初始化。请关闭占用它的程序后重试。";
             return ERROR_SHARING_VIOLATION;
         }
-        if (initialize) state(VmState::Preparing);
+        if (initialize) {
+            // A retry after reset must use the new selection without deleting again.
+            const AppConfig defaults{};
+            const bool reset = reinstall_ && config_.cpus == defaults.cpus &&
+                config_.memory_mib == defaults.memory_mib && config_.disk_gib == defaults.disk_gib &&
+                config_.whpx == defaults.whpx;
+            const bool saved = reset
+                ? DeleteFileW((folder + L"\\config.ini").c_str()) || GetLastError() == ERROR_FILE_NOT_FOUND
+                : write_config(directory_, config_);
+            const DWORD code = saved ? ERROR_SUCCESS : GetLastError();
+            state(VmState::Preparing);
+            if (!saved) {
+                error = reinstall_ ? L"旧系统盘已删除，无法保存新的配置。" : L"无法保存安装配置。";
+                error += L"请检查 data/config.ini 的写入权限和文件占用，然后重试。";
+                return code ? code : ERROR_WRITE_FAULT;
+            }
+        }
         const auto qemu_log = logs + L"\\qemu.log";
         MoveFileExW(qemu_log.c_str(), (logs + L"\\qemu.previous.log").c_str(), MOVEFILE_REPLACE_EXISTING);
         Handle log(CreateFileW(qemu_log.c_str(), GENERIC_WRITE,
@@ -547,7 +565,7 @@ DWORD VmSession::worker()
             diagnostics.write(LogLevel::Info, "Starting official Debian network installer");
             const auto name = pipe + L".partial";
             const auto temp = folder + L"\\" + name;
-            DWORD result = run_installer(directory_, name, window_, abort_, log, input, config_, error);
+            DWORD result = run_installer(job, directory_, name, window_, abort_, log, input, config_, error);
             if (!result && !qcow2_header(temp)) result = ERROR_BAD_FORMAT;
             if (!result && WaitForSingleObject(abort_, 0) == WAIT_OBJECT_0) result = ERROR_CANCELLED;
             if (!result && !MoveFileExW(temp.c_str(), disk_path.c_str(), MOVEFILE_WRITE_THROUGH)) {
@@ -592,7 +610,7 @@ DWORD VmSession::worker()
         args.insert(args.end(), {L"-accel", L"tcg"});
 
         state(VmState::Starting);
-        Handle process(run_process(directory_, L"runtime\\qemu-system-x86_64.exe", args, log, input));
+        Handle process(run_process(job, directory_, L"runtime\\qemu-system-x86_64.exe", args, log, input));
         if (!process.valid()) {
             error = L"无法启动 QEMU。请检查便携包的 runtime 目录是否完整。";
             return GetLastError();

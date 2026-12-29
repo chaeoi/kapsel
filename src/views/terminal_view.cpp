@@ -204,6 +204,7 @@ TerminalView::~TerminalView()
     if (font_italic_) DeleteObject(font_italic_);
     if (font_bold_italic_) DeleteObject(font_bold_italic_);
     if (font_ui_) DeleteObject(font_ui_);
+    if (font_status_) DeleteObject(font_status_);
 }
 
 void TerminalView::rebuild_fonts()
@@ -213,6 +214,7 @@ void TerminalView::rebuild_fonts()
     if (font_italic_) DeleteObject(font_italic_);
     if (font_bold_italic_) DeleteObject(font_bold_italic_);
     if (font_ui_) DeleteObject(font_ui_);
+    if (font_status_) DeleteObject(font_status_);
 
     const int pt = static_cast<int>(font_size_);
     font_regular_     = theme::make_mono_font(dpi_, pt, FW_NORMAL, false, false);
@@ -220,6 +222,7 @@ void TerminalView::rebuild_fonts()
     font_italic_      = theme::make_mono_font(dpi_, pt, FW_NORMAL, true, false);
     font_bold_italic_ = theme::make_mono_font(dpi_, pt, FW_BOLD, true, false);
     font_ui_          = theme::make_ui_font(dpi_, 9, FW_NORMAL);
+    font_status_      = theme::make_ui_font(dpi_, 13, FW_SEMIBOLD);
 
     pad_x_ = theme::scale(dpi_, 14);
     pad_y_ = theme::scale(dpi_, 10);
@@ -262,14 +265,25 @@ void TerminalView::set_font_size(unsigned points)
     InvalidateRect(window_, nullptr, FALSE);
 }
 
-void TerminalView::set_placeholder(std::wstring text)
+void TerminalView::set_placeholder(std::wstring text, int install_step)
 {
+    install_step_ = install_step;
     placeholder_ = std::move(text);
     if (!received_data_) InvalidateRect(window_, nullptr, FALSE);
 }
 
+void TerminalView::show_notice(std::wstring text)
+{
+    notice_ = std::move(text);
+    SetTimer(window_, hud_timer_id, 3500, nullptr);
+    InvalidateRect(window_, nullptr, FALSE);
+}
+
 void TerminalView::reset()
 {
+    title_bytes_.clear();
+    notice_.clear();
+    show_hud_ = false;
     if (terminal_) vterm_free(terminal_);
     terminal_ = vterm_new(rows_, cols_);
     if (!terminal_) {
@@ -399,6 +413,10 @@ void TerminalView::reflow_terminal(int new_rows, int new_cols)
             logical.emplace_back();
         }
         auto& line = logical.back().cells;
+        // A wide glyph wraps early. Drop only the unused cell, never a typed space.
+        if (i > 0 && raw[i].continuation && !raw[i].cells.empty() && raw[i].cells.front().width == 2 &&
+            !line.empty() && !line.back().chars[0])
+            line.pop_back();
         const int base = static_cast<int>(line.size());
         if (i == abs_cur_row) {
             cur_ll = static_cast<int>(logical.size()) - 1;
@@ -493,7 +511,6 @@ void TerminalView::reflow_terminal(int new_rows, int new_cols)
 
     for (int vr = 0; vr < vis_count; ++vr) {
         const auto& row = wrapped_rows[static_cast<size_t>(split + vr)];
-        int written_cols = 0;
         for (const auto& cell : row.cells) {
             if (cell.chars[0] == UINT32_MAX) continue;
             if (!style_active || !same_style(prev_style, cell)) {
@@ -510,19 +527,11 @@ void TerminalView::reflow_terminal(int new_rows, int new_cols)
                     else append_utf8(replay, cp);
                 }
             }
-            written_cols += std::clamp(static_cast<int>(cell.width), 1, 2);
         }
-        if (vr + 1 < vis_count) {
-            if (row.wrapped) {
-                // Pad to full new_cols so libvterm naturally auto-wraps and sets continuation=1!
-                if (written_cols < new_cols) {
-                    if (style_active) { replay += "\x1b[0m"; style_active = false; }
-                    replay.append(static_cast<size_t>(new_cols - written_cols), ' ');
-                }
-            } else {
-                if (style_active) { replay += "\x1b[0m"; style_active = false; }
-                replay += "\r\n";
-            }
+        // Let libvterm wrap the next glyph itself, including wide characters.
+        if (vr + 1 < vis_count && !row.wrapped) {
+            if (style_active) { replay += "\x1b[0m"; style_active = false; }
+            replay += "\r\n";
         }
     }
 
@@ -620,17 +629,24 @@ int TerminalView::cb_settermprop(VTermProp prop, VTermValue* val, void* ctx)
         self.has_sel_ = false;
         InvalidateRect(self.window_, nullptr, FALSE);
         return 1;
-    case VTERM_PROP_TITLE:
-        if (self.callbacks_.on_title && val->string.str && val->string.len > 0) {
-            std::string raw(val->string.str, val->string.len);
-            const int n = MultiByteToWideChar(CP_UTF8, 0, raw.data(), static_cast<int>(raw.size()), nullptr, 0);
-            if (n > 0) {
-                std::wstring title(n, L'\0');
-                MultiByteToWideChar(CP_UTF8, 0, raw.data(), static_cast<int>(raw.size()), title.data(), n);
-                self.callbacks_.on_title(title);
-            }
+    case VTERM_PROP_TITLE: {
+        if (!self.callbacks_.on_title) return 1;
+        const auto& fragment = val->string;
+        auto& raw = self.title_bytes_;
+        if (fragment.initial) raw.clear();
+        constexpr size_t limit = 4096;
+        if (fragment.str && fragment.len && raw.size() <= limit)
+            raw.append(fragment.str, std::min<size_t>(fragment.len, limit + 1 - raw.size()));
+        if (fragment.final && raw.size() <= limit) {
+            // A fragment boundary can split a UTF-8 code point.
+            std::wstring title(raw.size(), L'\0');
+            if (!raw.empty())
+                title.resize(MultiByteToWideChar(CP_UTF8, 0, raw.data(), static_cast<int>(raw.size()),
+                                                 title.data(), static_cast<int>(title.size())));
+            self.callbacks_.on_title(title);
         }
         return 1;
+    }
     default:
         return 0;
     }
@@ -651,7 +667,7 @@ int TerminalView::cb_sb_pushline(int cols, const VTermScreenCell* cells, void* c
     row.cells.assign(cells, cells + cols);
     if (self.terminal_) {
         const auto* info = vterm_state_get_lineinfo(vterm_obtain_state(self.terminal_), 0);
-        row.wrapped = info && info->continuation != 0 && !row.cells.empty() && !cell_is_blank(row.cells.back());
+        row.wrapped = info && info->continuation != 0;
     }
     self.history_.push_back(std::move(row));
     if (self.scroll_ > 0)
@@ -664,8 +680,13 @@ int TerminalView::cb_sb_popline(int cols, VTermScreenCell* cells, void* ctx)
     auto& self = *static_cast<TerminalView*>(ctx);
     if (self.reflowing_ || self.history_.empty()) return 0;
     const auto& line = self.history_.back().cells;
+    // libvterm advances by cell.width, including in the padding of reflowed rows.
+    VTermScreenCell blank{};
+    blank.width = 1;
+    vterm_state_get_default_colors(vterm_obtain_state(self.terminal_), &blank.fg, &blank.bg);
     for (int c = 0; c < cols; ++c) {
-        cells[c] = c < static_cast<int>(line.size()) ? line[static_cast<size_t>(c)] : VTermScreenCell{};
+        cells[c] = c < static_cast<int>(line.size()) ? line[static_cast<size_t>(c)] : blank;
+        if (cells[c].width < 1) cells[c].width = 1;
     }
     self.history_.pop_back();
     self.scroll_ = std::min(self.scroll_, static_cast<int>(self.history_.size()));
@@ -675,7 +696,8 @@ int TerminalView::cb_sb_popline(int cols, VTermScreenCell* cells, void* ctx)
 void TerminalView::cb_output(const char* bytes, size_t len, void* ctx)
 {
     auto& self = *static_cast<TerminalView*>(ctx);
-    if (self.callbacks_.on_input) self.callbacks_.on_input(bytes, len);
+    if (self.paste_output_) self.paste_output_->append(bytes, len);
+    else if (self.callbacks_.on_input) self.callbacks_.on_input(bytes, len);
 }
 
 VTermScreenCell TerminalView::cell_at(int view_row, int col) const
@@ -791,6 +813,15 @@ void TerminalView::copy_selection()
     for (int abs_line = a.line; abs_line <= b.line; ++abs_line) {
         const int c0 = (abs_line == a.line) ? a.col : 0;
         const int c1 = (abs_line == b.line) ? b.col : cols_;
+        bool wrapped = false;
+        if (abs_line < b.line) {
+            if (abs_line < hist_n) {
+                wrapped = history_[static_cast<size_t>(abs_line)].wrapped;
+            } else if (terminal_ && abs_line - hist_n + 1 < rows_) {
+                const auto* next = vterm_state_get_lineinfo(vterm_obtain_state(terminal_), abs_line - hist_n + 1);
+                wrapped = next && next->continuation;
+            }
+        }
         const size_t line_start = text.size();
         for (int col = c0; col < c1; ++col) {
             VTermScreenCell cell{};
@@ -804,6 +835,8 @@ void TerminalView::copy_selection()
             }
             if (cell.chars[0] == UINT32_MAX) continue;
             if (!cell.chars[0]) {
+                // A double-width character may wrap before the final empty column.
+                if (wrapped && col == cols_ - 1) continue;
                 text.push_back(L' ');
             } else {
                 for (uint32_t cp : cell.chars) {
@@ -812,6 +845,7 @@ void TerminalView::copy_selection()
                 }
             }
         }
+        if (wrapped) continue;
         while (text.size() > line_start && text.back() == L' ') text.pop_back();
         if (abs_line < b.line) text += L"\r\n";
     }
@@ -833,28 +867,41 @@ void TerminalView::copy_selection()
 void TerminalView::paste_clipboard()
 {
     if (!terminal_ || !OpenClipboard(window_)) return;
-    HANDLE mem = GetClipboardData(CF_UNICODETEXT);
-    if (mem) {
-        if (const auto* text = static_cast<const wchar_t*>(GlobalLock(mem))) {
-            const size_t len = std::min<size_t>(GlobalSize(mem) / sizeof(wchar_t), 32768);
-            scroll_ = 0;
-            vterm_keyboard_start_paste(terminal_);
-            for (size_t i = 0; i < len && text[i]; ++i) {
-                uint32_t cp = text[i];
-                if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < len &&
-                    text[i + 1] >= 0xDC00 && text[i + 1] <= 0xDFFF) {
-                    cp = 0x10000 + ((cp - 0xD800) << 10) + (text[++i] - 0xDC00);
-                }
-                if (cp == L'\r' && i + 1 < len && text[i + 1] == L'\n') ++i;
-                if (cp == L'\n') cp = L'\r';
-                if (cp >= L' ' || cp == L'\r' || cp == L'\t')
-                    vterm_keyboard_unichar(terminal_, cp, VTERM_MOD_NONE);
-            }
-            vterm_keyboard_end_paste(terminal_);
+    constexpr size_t limit = 1024 * 1024;
+    std::wstring text;
+    if (HANDLE mem = GetClipboardData(CF_UNICODETEXT)) {
+        if (const auto* data = static_cast<const wchar_t*>(GlobalLock(mem))) {
+            const size_t count = std::min<size_t>(GlobalSize(mem) / sizeof(wchar_t), limit + 1);
+            text.assign(data, std::find(data, data + count, L'\0'));
             GlobalUnlock(mem);
         }
     }
     CloseClipboard();
+    if (text.empty()) return;
+    if (text.size() > limit) {
+        show_notice(L"粘贴内容过长，未发送。请分段粘贴");
+        return;
+    }
+    // Queue the bracketed paste markers and payload as a single input operation.
+    std::string bytes;
+    bytes.reserve(text.size());
+    paste_output_ = &bytes;
+    vterm_keyboard_start_paste(terminal_);
+    for (size_t i = 0; i < text.size(); ++i) {
+        uint32_t cp = text[i];
+        if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < text.size() &&
+            text[i + 1] >= 0xDC00 && text[i + 1] <= 0xDFFF) {
+            cp = 0x10000 + ((cp - 0xD800) << 10) + (text[++i] - 0xDC00);
+        }
+        if (cp == L'\r' && i + 1 < text.size() && text[i + 1] == L'\n') ++i;
+        if (cp == L'\n') cp = L'\r';
+        if (cp >= L' ' || cp == L'\r' || cp == L'\t')
+            vterm_keyboard_unichar(terminal_, cp, VTERM_MOD_NONE);
+    }
+    vterm_keyboard_end_paste(terminal_);
+    paste_output_ = nullptr;
+    scroll_ = 0;
+    if (callbacks_.on_input && !bytes.empty()) callbacks_.on_input(bytes.data(), bytes.size());
 }
 
 void TerminalView::paint_row(HDC dc, int view_row, int min_x, int max_x)
@@ -992,6 +1039,36 @@ void TerminalView::paint_scrollbar(HDC dc, const RECT& client)
     theme::draw_round_rect(dc, thumb, col, col, thumb.right - thumb.left);
 }
 
+void TerminalView::paint_placeholder(HDC dc, const RECT& client)
+{
+    const auto s = [&](int v) { return theme::scale(dpi_, v); };
+    const int cx = client.right / 2;
+    const int cy = client.bottom / 2;
+    const UINT centered = DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
+    const bool installing = install_step_ >= 0;
+    const int top = cy - s(installing ? 104 : 52);
+    const RECT badge{cx - s(26), top, cx + s(26), top + s(52)};
+    theme::draw_round_rect(dc, badge, theme::accent_bg, theme::accent_bg, s(16));
+    theme::draw_icon(dc, installing ? theme::Icon::Download : theme::Icon::Terminal,
+                     badge, theme::accent, dpi_, 26);
+    theme::draw_text(dc, placeholder_.c_str(), {0, top + s(68), client.right, top + s(100)},
+                     font_status_, theme::text_primary, centered);
+    if (!installing) return;
+
+    // These represent observed installer stages, not estimated percentages.
+    const wchar_t* labels[] = {L"下载安装程序", L"准备系统盘", L"安装系统", L"完成配置"};
+    const int stride = s(112);
+    for (int i = 0; i < 4; ++i) {
+        const int x = cx + (i - 2) * stride;
+        const auto bar = i <= install_step_ ? theme::accent : theme::border_strong;
+        theme::draw_round_rect(dc, {x + s(3), cy + s(22), x + stride - s(3), cy + s(26)}, bar, bar, s(2));
+        const auto color = i == install_step_ ? theme::accent : i < install_step_ ? theme::text_secondary : theme::text_muted;
+        theme::draw_text(dc, labels[i], {x, cy + s(34), x + stride, cy + s(58)}, font_ui_, color, centered);
+    }
+    theme::draw_text(dc, L"可在「设置 → 运行日志」中查看 install.log。关闭窗口将中断安装。",
+                     {0, cy + s(86), client.right, cy + s(110)}, font_ui_, theme::text_muted, centered);
+}
+
 void TerminalView::paint()
 {
     PAINTSTRUCT ps{};
@@ -1004,8 +1081,7 @@ void TerminalView::paint()
         theme::fill_rect(dc, ps.rcPaint, term_bg);
 
         if (!received_data_ && !placeholder_.empty()) {
-            theme::draw_text(dc, placeholder_.c_str(), client, font_ui_, theme::text_muted,
-                             DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+            paint_placeholder(dc, client);
         } else {
             HGDIOBJ prev_font = SelectObject(dc, font_regular_);
             const int first = std::max(0L, (ps.rcPaint.top - pad_y_) / cell_h_);
@@ -1015,20 +1091,27 @@ void TerminalView::paint()
                 paint_row(dc, r, ps.rcPaint.left, ps.rcPaint.right);
             SelectObject(dc, prev_font);
             paint_scrollbar(dc, client);
-
-            if (show_hud_) {
-                const auto s = [&](int v) { return theme::scale(dpi_, v); };
-                const std::wstring hud = std::to_wstring(cols_) + L" × " +
-                    std::to_wstring(rows_) + L"  ·  " + std::to_wstring(font_size_) + L" pt";
-                const int hw = s(126);
-                const int hh = s(26);
-                const int pad = s(14);
-                RECT hrc{client.right - pad - hw, client.bottom - pad - hh,
-                         client.right - pad, client.bottom - pad};
-                theme::draw_round_rect(dc, hrc, theme::surface_bg, theme::border_strong, hh / 2);
-                theme::draw_text(dc, hud.c_str(), hrc, font_ui_, theme::text_secondary,
-                                 DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-            }
+        }
+        if (!notice_.empty()) {
+            const int pad = theme::scale(dpi_, 14);
+            const int width = std::min<int>(client.right - 2 * pad, theme::scale(dpi_, 348));
+            RECT rc{client.right - width - pad, client.bottom - pad - theme::scale(dpi_, 36),
+                    client.right - pad, client.bottom - pad};
+            theme::draw_round_rect(dc, rc, theme::banner_warn_bg, theme::banner_warn_border, pad / 2);
+            theme::draw_text(dc, notice_.c_str(), rc, font_ui_, theme::status_warn,
+                             DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        } else if (show_hud_) {
+            const auto s = [&](int v) { return theme::scale(dpi_, v); };
+            const std::wstring hud = std::to_wstring(cols_) + L" × " +
+                std::to_wstring(rows_) + L"  ·  " + std::to_wstring(font_size_) + L" pt";
+            const int hw = s(126);
+            const int hh = s(26);
+            const int pad = s(14);
+            RECT hrc{client.right - pad - hw, client.bottom - pad - hh,
+                     client.right - pad, client.bottom - pad};
+            theme::draw_round_rect(dc, hrc, theme::surface_bg, theme::border_strong, hh / 2);
+            theme::draw_text(dc, hud.c_str(), hrc, font_ui_, theme::text_secondary,
+                             DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
         }
     }
     EndPaint(window_, &ps);
@@ -1333,6 +1416,7 @@ LRESULT TerminalView::handle(UINT message, WPARAM wp, LPARAM lp)
         if (wp == hud_timer_id) {
             KillTimer(window_, hud_timer_id);
             show_hud_ = false;
+            notice_.clear();
             InvalidateRect(window_, nullptr, FALSE);
             return 0;
         }

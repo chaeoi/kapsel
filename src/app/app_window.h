@@ -79,6 +79,7 @@ private:
     VmState state_ = VmState::Stopped;
     AfterStop after_stop_ = AfterStop::None;
     std::wstring error_text_;
+    bool install_failed_ = false;
     std::wstring guest_title_;
 
     RECT rc_restart_{};
